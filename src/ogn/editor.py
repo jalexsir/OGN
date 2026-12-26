@@ -1,0 +1,490 @@
+"""Приватний чат редактора (contracts/editor-chat.md)."""
+
+import html
+import logging
+import re
+from collections.abc import Callable
+from datetime import date, datetime, time
+
+from telegram import (
+    Bot,
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+    Update,
+)
+from telegram.constants import ParseMode
+from telegram.error import BadRequest, TelegramError
+
+from ogn.collector import Collector
+from ogn.config import KYIV, Config
+from ogn.planner import DayPlanner
+from ogn.publisher import Outcome
+from ogn.store import News, Store
+from ogn.text import normalize
+
+log = logging.getLogger(__name__)
+
+NOTE_LIMIT = 500
+PROMPT = "Текст для новини №{}"
+_PROMPT_RE = re.compile(r"Текст для новини №(\d+)")
+_CALLBACK = re.compile(
+    r"(?P<act>[axmtdpn]):(?P<id>\d{1,12})"
+    r"|(?P<rub>r):(?P<rid>\d{1,12}):(?P<key>[a-z0-9_]{1,20})"
+    r"|(?P<ok>ok):(?P<okday>\d{4}-\d\d-\d\d):(?P<n>\d)"
+    r"|(?P<day_act>ps|go):(?P<day>\d{4}-\d\d-\d\d)"
+)
+_STATUS = {
+    "pending": "ще не показана",
+    "sent": "чекає рішення",
+    "rejected": "❌ Відхилено",
+    "publishing": "надсилається в канал",
+    "uncertain": "невідомо, чи вийшла: перевірте канал",
+    "published": "✅ Вийшла в каналі",
+}
+HELP = """Тут ви відбираєте новини для каналу «Тільки хороші новини».
+
+Щоранку приходить план дня: без вашого «Публікуємо» новини з черги не виходять. Напишіть «Сьогодні пауза», і канал мовчатиме до завтра.
+
+/plan — план на сьогодні
+/pause, /resume — пауза і продовження
+/collect — зібрати новини зараз
+/pending — новини без рішення
+/queue — черга
+/filtered — що відсіяно й чому
+/status — стан"""
+
+
+def cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def esc(text: str, limit: int = 300) -> str:
+    return html.escape(cut(text, limit))
+
+
+def local(when: datetime, fmt: str = "%H:%M") -> str:
+    return when.astimezone(KYIV).strftime(fmt)
+
+
+def button(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=data)
+
+
+class Editor:
+    def __init__(
+        self,
+        bot: Bot,
+        editor_id: int,
+        channel_id: str | int,
+        store: Store,
+        cfg: Config,
+        planner: DayPlanner,
+        collector: Collector,
+        clock: Callable[[], datetime],
+    ) -> None:
+        self._bot = bot
+        self._id = editor_id
+        self._channel = channel_id
+        self._store = store
+        self._cfg = cfg
+        self._planner = planner
+        self._collector = collector
+        self._clock = clock
+        self._commands = {
+            "start": self._help,
+            "help": self._help,
+            "plan": self.show_plan,
+            "pause": self._pause_today,
+            "resume": self._resume_today,
+            "collect": self._collect,
+            "pending": self._pending,
+            "queue": self._queue,
+            "filtered": self._filtered,
+            "status": self._status,
+        }
+
+    # --- вхідні події ---
+
+    def _allowed(self, update: Update) -> bool:
+        user, chat = update.effective_user, update.effective_chat
+        return bool(user and chat and user.id == self._id and chat.id == self._id)
+
+    async def on_message(self, update: Update, _context=None) -> None:
+        message = update.message
+        if not self._allowed(update) or message is None or not message.text:
+            return
+        text = message.text.strip()
+        if m := re.match(r"/(\w+)(?:@\w+)?(?:\s|$)", text):
+            name = m.group(1).lower()
+            if name == "pause":
+                await self._pause(message.date.astimezone(KYIV).date())
+            elif name in self._commands:
+                await self._commands[name]()
+            else:
+                await self._say("Такої команди немає. Перелік: /start")
+            return
+        phrase = normalize(text).rstrip(" .!…")
+        # Дата самого повідомлення: учорашня пауза, отримана після простою, не зупиняє сьогодні.
+        if phrase == "сьогодні пауза":
+            await self._pause(message.date.astimezone(KYIV).date())
+        elif phrase == "продовжити":
+            await self._resume_today()
+        elif news_id := self._prompted(message):
+            await self._save_note(news_id, text)
+        else:
+            await self._say("Не зрозумів. Щоб зупинити канал, напишіть «Сьогодні пауза». Довідка: /start")
+
+    @staticmethod
+    def _prompted(message: Message) -> int | None:
+        reply = message.reply_to_message
+        if not reply or not reply.from_user or not reply.from_user.is_bot:
+            return None
+        m = _PROMPT_RE.match(reply.text or "")
+        return int(m.group(1)) if m else None
+
+    async def on_callback(self, update: Update, _context=None) -> None:
+        query = update.callback_query
+        if not self._allowed(update) or query is None:
+            return
+        m = _CALLBACK.fullmatch(query.data or "")
+        answer = "Ця кнопка вже не діє"
+        if m:
+            message_id = query.message.message_id if query.message else None
+            if m["ok"]:
+                answer = await self._confirm(m["okday"], int(m["n"]))
+            elif m["day_act"]:
+                answer = await self._day_action(m["day_act"], m["day"])
+            else:
+                news = self._store.get(int(m["id"] or m["rid"]))
+                if news:
+                    answer = await self._news_action(m["act"] or "r", news, m["key"], message_id)
+        try:
+            await query.answer(answer)
+        except BadRequest:
+            pass  # відповідь на стару кнопку вже не приймається
+
+    async def _news_action(self, act: str, news: News, key: str | None, message_id: int | None) -> str:
+        store = self._store
+        if act == "m":
+            if news.status not in ("sent", "queued"):
+                return self._state(news)
+            await self._edit(message_id, self.card_text(news), self._rubric_keyboard(news))
+            return "Оберіть рубрику"
+        if act == "t":
+            if news.status not in ("sent", "queued"):
+                return self._state(news)
+            await self._say(PROMPT.format(news.id) + f": 1–2 речення, до {NOTE_LIMIT} символів", ForceReply())
+            return "Напишіть текст у відповідь"
+
+        in_plan = False
+        if act == "r":
+            changed = self._cfg.has_rubric(key) and store.set_rubric(news.id, key)
+            answer = "Рубрику змінено"
+        elif act == "a":
+            changed = store.approve(news.id)
+            answer = "Додано в чергу"
+        elif act == "x":
+            changed = store.reject(news.id)
+            answer = "Відхилено"
+        elif act == "d":
+            changed = store.remove_from_queue(news.id)
+            answer = "Прибрано з черги"
+            in_plan = True
+        elif act == "p":
+            changed = store.confirm_published(news.id, self._clock())
+            answer = "Позначено як опубліковану"
+        else:
+            changed = store.retry_uncertain(news.id)
+            answer = "Повернуто в чергу"
+        if not changed:
+            return self._state(store.get(news.id))
+        if act in "adn":
+            self._planner.fill()
+            await self._refresh_plan()
+        news = store.get(news.id)
+        if in_plan or act in "pn":
+            message_id = news.editor_message_id
+        await self._edit(message_id, self.card_text(news), self._card_keyboard(news))
+        return answer
+
+    # --- картка новини ---
+
+    def _state(self, news: News) -> str:
+        if news.status == "queued":
+            f = self._planner.forecast(news.id)
+            if f.when:
+                tail = ", якщо підтвердите план" if f.needs_confirmation else ""
+                return f"🕒 У черзі: сьогодні о {local(f.when)}{tail}"
+            return "🕒 У черзі: завтра" if f.days == 1 else f"⚠️ У черзі: вийде через {f.days} дн."
+        return _STATUS[news.status]
+
+    def card_text(self, news: News) -> str:
+        lines = [f"<b>{esc(news.title)}</b>"]
+        if news.summary:
+            lines.append(esc(news.summary, 500))
+        when = local(news.published_at, "%d.%m %H:%M") if news.published_at else "дата невідома"
+        lines.append(f'<a href="{html.escape(news.link)}">{esc(news.source_name)}</a> · {when}')
+        if news.article_check == "warning":
+            lines.append("⚠️ у статті згадано: " + esc(", ".join(news.article_terms)))
+        elif news.article_check == "unavailable":
+            lines.append("⚠️ статтю не вдалося прочитати: перевірте самі")
+        if self._cfg.has_rubric(news.rubric or ""):
+            rubric = self._cfg.rubric(news.rubric)
+            lines.append(f"Рубрика: {rubric.emoji} {esc(rubric.name)}")
+        if news.editor_note:
+            lines.append("Ваш текст: " + esc(news.editor_note, NOTE_LIMIT))
+        if news.status != "sent" and news.status != "pending":
+            lines.append(f"<b>{self._state(news)}</b>")
+        return "\n\n".join(lines)
+
+    def _card_keyboard(self, news: News) -> InlineKeyboardMarkup | None:
+        extra = [button("Рубрика", f"m:{news.id}"), button("✍️ Додати текст", f"t:{news.id}")]
+        if news.status in ("pending", "sent"):
+            main = [button("✅ Публікувати", f"a:{news.id}"), button("❌ Відхилити", f"x:{news.id}")]
+            return InlineKeyboardMarkup([main, extra])
+        if news.status == "queued":
+            return InlineKeyboardMarkup([extra, [button("Прибрати", f"d:{news.id}")]])
+        return None
+
+    def _rubric_keyboard(self, news: News) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [button(f"{'✓ ' if r.key == news.rubric else ''}{r.emoji} {r.name}", f"r:{news.id}:{r.key}")]
+                for r in self._cfg.rubrics
+            ]
+        )
+
+    async def send_cards(self) -> int:
+        """Показує редакторові нові новини."""
+        sent = 0
+        for news in self._collector.candidates():
+            try:
+                message = await self._say(self.card_text(news), self._card_keyboard(news), quiet=self._is_night())
+            except TelegramError as e:
+                log.warning("Картку не надіслано: %s", type(e).__name__)
+                break  # новина лишається pending до наступного збору
+            self._store.mark_sent(news.id, message.message_id)
+            sent += 1
+        return sent
+
+    def _is_night(self) -> bool:
+        now = self._clock().astimezone(KYIV).time()
+        return now >= time(22) or now < self._cfg.plan_at
+
+    async def _save_note(self, news_id: int, text: str) -> None:
+        if len(text) > NOTE_LIMIT:
+            await self._say(f"Задовго: {len(text)} символів із {NOTE_LIMIT}. Скоротіть і надішліть ще раз відповіддю на запит.")
+            return
+        if not self._store.set_note(news_id, text):
+            await self._say("Цю новину вже не можна змінити.")
+            return
+        news = self._store.get(news_id)
+        await self._edit(news.editor_message_id, self.card_text(news), self._card_keyboard(news))
+        await self._say("Текст додано.")
+
+    # --- план дня ---
+
+    def _plan_view(self) -> tuple[str, InlineKeyboardMarkup | None]:
+        plan = self._planner.plan()
+        day = self._planner.today()
+        head = f"📋 <b>План на {day:%d.%m}</b>"
+        waiting = len(self._store.queue())
+        if plan is None:
+            return f"{head}\n\nПрийде о {self._cfg.plan_at:%H:%M}. У черзі новин: {waiting}.", None
+        if plan.status == "paused":
+            text = f"⏸ <b>Сьогодні пауза</b>\n\nЗ черги нічого не виходить. Чекають новин: {waiting}."
+            return text, InlineKeyboardMarkup([[button("Продовжити", f"go:{day}")]])
+
+        items = self._planner.preview()
+        lines = [f"{local(when)} — {esc(n.title, 150)} ({esc(n.source_name, 40)})" for when, n in items]
+        body = "\n".join(lines) or "Черга порожня."
+        rows = []
+        if plan.status == "proposed":
+            if waiting > len(items):
+                body += f"\n\nУ черзі ще {waiting - len(items)}."
+            foot = "Без підтвердження новини з черги не виходять."
+            rows.append([button("✅ Публікуємо", f"ok:{day}:{self._planner.base_limit}")])
+            more = self._planner.suggested_limit()
+            if more > self._planner.base_limit:
+                rows.append([button(f"Публікуємо до {more} новин", f"ok:{day}:{more}")])
+        else:
+            foot = "✅ Підтверджено. Схвалене протягом дня займе вільні години."
+        rows += [[button(f"Прибрати {local(when)}", f"d:{n.id}")] for when, n in items]
+        rows.append([button("⏸ Сьогодні пауза", f"ps:{day}")])
+        return f"{head}\n\n{body}\n\n{foot}", InlineKeyboardMarkup(rows)
+
+    async def show_plan(self) -> None:
+        text, keyboard = self._plan_view()
+        message = await self._say(text, keyboard)
+        if self._planner.plan():
+            self._store.set_plan_message(self._planner.today(), message.message_id)
+
+    async def _refresh_plan(self) -> None:
+        plan = self._planner.plan()
+        if plan and plan.message_id:
+            await self._edit(plan.message_id, *self._plan_view())
+
+    async def morning(self) -> None:
+        """Надсилає план дня, коли настає час. Невдале надсилання повторюється."""
+        self._planner.propose_if_due()
+        plan = self._planner.plan()
+        if plan and plan.status == "proposed" and plan.message_id is None:
+            await self.show_plan()
+
+    async def _confirm(self, day: str, limit: int) -> str:
+        confirmed = day == self._planner.today().isoformat() and self._planner.confirm(self._planner.today(), limit)
+        await self._refresh_plan()
+        return "План підтверджено" if confirmed else "Цей план уже не діє"
+
+    async def _day_action(self, act: str, day: str) -> str:
+        when = self._planner.today()
+        if day != when.isoformat():
+            return "Це план за інший день"
+        changed = self._planner.pause(when) if act == "ps" else self._planner.resume(when)
+        await self._refresh_plan()
+        if act == "ps":
+            return "Канал на паузі до завтра"
+        return "Підтвердьте план ще раз" if changed else "Паузи немає"
+
+    async def _pause(self, day: date) -> None:
+        if day != self._planner.today():
+            await self._say(f"Пауза за {day:%d.%m} уже минула. Щоб зупинити канал сьогодні, надішліть «Сьогодні пауза» ще раз.")
+            return
+        self._planner.pause(day)
+        await self.show_plan()
+
+    async def _pause_today(self) -> None:
+        await self._pause(self._planner.today())
+
+    async def _resume_today(self) -> None:
+        if self._planner.resume(self._planner.today()):
+            await self.show_plan()
+        else:
+            await self._say("Сьогодні паузи немає.")
+
+    # --- команди ---
+
+    async def _help(self) -> None:
+        await self._say(HELP)
+
+    async def _collect(self) -> None:
+        await self._say("Збираю новини…")
+        summary = await self._collector.collect()
+        if summary is None:
+            await self._say("Збір уже триває.")
+            return
+        sent = await self.send_cards()
+        text = f"Нових: {summary.new}. Відсіяно: {summary.filtered}. Показано: {sent}. Чекають показу: {self._store.count('pending')}."
+        if summary.failed:
+            text += "\nНе відповіли: " + esc(", ".join(summary.failed))
+        await self._say(text)
+
+    async def _pending(self) -> None:
+        waiting = self._store.with_status("sent", limit=10)
+        for news in waiting:
+            message = await self._say(self.card_text(news), self._card_keyboard(news))
+            self._store.set_message(news.id, message.message_id)
+        await self._say(f"Без рішення: {self._store.count('sent')}. Ще не показано: {self._store.count('pending')}.")
+
+    async def _queue(self) -> None:
+        queue = self._store.queue()
+        if not queue:
+            await self._say("Черга порожня.")
+            return
+        shown = queue[:20]
+        lines = [f"{i}. {esc(n.title, 100)}\n{self._state(n)}" for i, n in enumerate(shown, 1)]
+        if len(queue) > len(shown):
+            lines.append(f"…і ще {len(queue) - len(shown)}")
+        buttons = [button(f"Прибрати {i}", f"d:{n.id}") for i, n in enumerate(shown, 1)]
+        await self._say("\n\n".join(lines), InlineKeyboardMarkup([buttons[i : i + 3] for i in range(0, len(buttons), 3)]))
+
+    async def _filtered(self) -> None:
+        items = self._store.with_status("filtered", newest=True, limit=20)
+        lines = [
+            f'<a href="{html.escape(n.link)}">{esc(n.title, 100)}</a> ({esc(n.source_name, 20)})\n{esc(n.filter_reason, 50)}'
+            for n in items
+        ]
+        await self._say("\n\n".join(lines) or "Нічого не відсіяно.")
+
+    async def _status(self) -> None:
+        last = self._collector.last_run
+        lines = [f"Останній збір: {local(last, '%d.%m %H:%M')}" if last else "Збору після запуску ще не було"]
+        for source in self._cfg.active_sources:
+            since = self._store.source(source.id).failing_since
+            if since:
+                lines.append(f"⚠️ {esc(source.name)} не відповідає з {local(since, '%d.%m %H:%M')}")
+        lines.append(f"У черзі: {len(self._store.queue())}. Без рішення: {self._store.count('sent')}")
+        plan = self._planner.plan()
+        if plan and plan.status == "confirmed":
+            items = self._planner.preview()
+            lines.append(f"Наступний вихід: {local(items[0][0])}" if items else "Сьогодні виходів більше немає")
+        else:
+            states = {None: "плану ще немає", "proposed": "план не підтверджено", "paused": "пауза"}
+            lines.append("Сьогодні: " + states[plan.status if plan else None])
+        await self._say("\n".join(lines))
+
+    # --- сповіщення ---
+
+    async def notify(self, news: News, outcome: Outcome, detail: str) -> None:
+        title = f"«{esc(news.title, 150)}»"
+        keyboard = None
+        if outcome is Outcome.PUBLISHED:
+            text = f"✅ Вийшла новина {title}{self._post_link(news)}"
+        elif outcome is Outcome.UNCERTAIN:
+            text = f"⚠️ Невідомо, чи вийшла новина {title}. Перевірте канал."
+            keyboard = InlineKeyboardMarkup([[button("Вийшов", f"p:{news.id}"), button("Повторити", f"n:{news.id}")]])
+        elif outcome is Outcome.BAD_CONTENT:
+            text = f"❌ Telegram не прийняв новину {title}: {esc(detail)}. Її вилучено з черги."
+        elif outcome is Outcome.REFUSED:
+            text = f"⚠️ Канал не прийняв новину {title}: {esc(detail)}. Вона лишилася в черзі. Перевірте права службового бота."
+        else:
+            text = f"⏰ Новина {title} не вийшла вчасно й лишилася в черзі."
+        await self._say(text, keyboard)
+        await self._edit(news.editor_message_id, self.card_text(news), self._card_keyboard(news))
+        await self._refresh_plan()
+
+    def _post_link(self, news: News) -> str:
+        if isinstance(self._channel, str):
+            return f"\nhttps://t.me/{self._channel[1:]}/{news.channel_message_id}"
+        return ""
+
+    async def report_uncertain(self) -> None:
+        """Після запуску нагадує про пости з невідомою долею."""
+        for news in self._store.with_status("uncertain"):
+            await self.notify(news, Outcome.UNCERTAIN, "")
+
+    async def report_broken_sources(self) -> None:
+        for source, since in self._collector.broken_sources():
+            await self._say(f"⚠️ Джерело {esc(source.name)} недоступне з {local(since, '%d.%m %H:%M')}.")
+            self._store.mark_alerted(source.id)
+
+    # --- надсилання ---
+
+    async def _say(self, text: str, keyboard=None, *, quiet: bool = False) -> Message:
+        return await self._bot.send_message(
+            chat_id=self._id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+            disable_notification=quiet,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+
+    async def _edit(self, message_id: int | None, text: str, keyboard: InlineKeyboardMarkup | None) -> None:
+        if message_id is None:
+            return
+        try:
+            await self._bot.edit_message_text(
+                chat_id=self._id,
+                message_id=message_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        except TelegramError as e:
+            # Без змін, видалене чи застаре повідомлення: стан у базі вже правильний.
+            log.info("Повідомлення не оновлено: %s", type(e).__name__)

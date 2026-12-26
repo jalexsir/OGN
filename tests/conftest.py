@@ -1,0 +1,157 @@
+import tomllib
+from datetime import UTC, datetime
+from itertools import count
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ogn.config import KYIV, parse_config
+from ogn.planner import DayPlanner
+from ogn.store import NewItem, Store
+
+ROOT = Path(__file__).parent.parent
+EDITOR_ID = 111
+CHANNEL = "@test_channel"
+
+
+class Clock:
+    """Керований годинник; час задається за Києвом."""
+
+    def __init__(self) -> None:
+        self.at("2027-01-11 07:00")
+
+    def at(self, value: str) -> None:
+        self.now = datetime.fromisoformat(value).replace(tzinfo=KYIV).astimezone(UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class FakeBot:
+    """Записує виклики; помилки для каналу задаються чергою `fail`."""
+
+    def __init__(self) -> None:
+        self.sent: list[SimpleNamespace] = []
+        self.edits: list[SimpleNamespace] = []
+        self.documents: list[SimpleNamespace] = []
+        self.fail: list[Exception] = []
+        self.on_channel_send = None
+        self._ids = count(1)
+
+    async def send_message(self, chat_id, text, **kwargs):
+        if chat_id == CHANNEL:
+            if self.on_channel_send:
+                await self.on_channel_send()
+            if self.fail:
+                raise self.fail.pop(0)
+        message = SimpleNamespace(message_id=next(self._ids), chat_id=chat_id, text=text, **kwargs)
+        self.sent.append(message)
+        return message
+
+    async def edit_message_text(self, **kwargs):
+        self.edits.append(SimpleNamespace(**kwargs))
+
+    async def send_document(self, **kwargs):
+        self.documents.append(SimpleNamespace(**kwargs))
+
+    @property
+    def posts(self):
+        return [m for m in self.sent if m.chat_id == CHANNEL]
+
+    @property
+    def chat(self):
+        return [m for m in self.sent if m.chat_id == EDITOR_ID]
+
+
+@pytest.fixture
+def raw_config() -> dict:
+    return tomllib.loads((ROOT / "config/channel.toml").read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def cfg(raw_config):
+    raw_config["schedule"]["slots"] = ["09:00", "13:00", "17:00", "21:00"]
+    return parse_config(raw_config)
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def bot():
+    return FakeBot()
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = Store(tmp_path / "ogn.db")
+    yield s
+    s.close()
+
+
+@pytest.fixture
+def planner(store, cfg, clock):
+    return DayPlanner(store, cfg, clock)
+
+
+@pytest.fixture
+def add(store, clock):
+    """Додає новину й доводить її до потрібного стану."""
+    numbers = count(1)
+
+    def _add(status="queued", **fields):
+        n = next(numbers)
+        values = dict(
+            link=f"https://example.com/{n}", source_id="shotam", source_name="ШоТам", title=f"Добра новина {n}",
+            article_check="clean", rubric="people", status="filtered" if status == "filtered" else "pending",
+        ) | fields
+        news_id = store.add(NewItem(**values), clock())
+        if status in ("sent", "queued"):
+            assert store.mark_sent(news_id, 1000 + n)
+        if status == "queued":
+            assert store.approve(news_id)
+        return news_id
+
+    return _add
+
+
+class FakeCollector:
+    """Збір без мережі: показує все, що чекає."""
+
+    def __init__(self, store):
+        self._store = store
+        self.last_run = None
+        self.busy = False
+
+    async def collect(self):
+        from ogn.collector import Summary
+
+        return None if self.busy else Summary(new=3, filtered=2, passed=1, failed=["Куншт"])
+
+    def candidates(self):
+        return self._store.with_status("pending")
+
+    def broken_sources(self):
+        return []
+
+
+@pytest.fixture
+def collector(store):
+    return FakeCollector(store)
+
+
+@pytest.fixture
+def editor(bot, store, cfg, planner, collector, clock):
+    from ogn.editor import Editor
+
+    return Editor(bot, EDITOR_ID, CHANNEL, store, cfg, planner, collector, clock)
+
+
+@pytest.fixture
+def chat(editor, clock):
+    from chat import Chat
+
+    return Chat(editor, clock)

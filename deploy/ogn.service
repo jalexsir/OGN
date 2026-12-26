@@ -1,0 +1,25 @@
+# Встановлення описано в README.md, розділ «Сервер».
+[Unit]
+Description=Наповнення каналу «Тільки хороші новини»
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ogn
+Group=ogn
+WorkingDirectory=/opt/ogn
+ExecStart=/opt/ogn/.venv/bin/python -m ogn
+Restart=always
+RestartSec=10
+# Помилка в налаштуваннях: перезапуск не допоможе.
+RestartPreventExitStatus=2
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ogn/data
+
+[Install]
+WantedBy=multi-user.target

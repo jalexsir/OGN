@@ -1,0 +1,30 @@
+# Секрети
+.env
+.env.*
+!.env.example
+
+# Дані каналу
+data/
+!tests/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+
+# Середовище
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.swp

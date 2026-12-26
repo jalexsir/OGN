@@ -1,0 +1,146 @@
+from datetime import timedelta
+
+import pytest
+
+from chat import buttons
+from ogn.editor import PROMPT
+
+
+async def test_card(editor, bot, store, add, clock):
+    clock.at("2027-01-11 12:00")
+    n = add("pending", title="А < Б", summary="Опис", article_check="warning", article_terms=("полеглих", "військових"))
+    assert await editor.send_cards() == 1
+    card = bot.chat[0]
+    assert "А &lt; Б" in card.text and "Опис" in card.text and "дата невідома" in card.text
+    assert "⚠️ у статті згадано: полеглих, військових" in card.text
+    assert buttons(card) == {
+        "✅ Публікувати": f"a:{n}", "❌ Відхилити": f"x:{n}", "Рубрика": f"m:{n}", "✍️ Додати текст": f"t:{n}",
+    }
+    assert card.link_preview_options.is_disabled and not card.disable_notification
+    assert store.get(n).status == "sent"
+    assert await editor.send_cards() == 0
+
+
+async def test_unreadable_article_and_night_silence(editor, bot, add, clock):
+    clock.at("2027-01-11 23:00")
+    add("pending", article_check="unavailable")
+    await editor.send_cards()
+    assert "не вдалося прочитати" in bot.chat[0].text and bot.chat[0].disable_notification
+
+
+async def test_publish_and_reject(chat, store, bot, add):
+    a, b = add("sent"), add("sent")
+    assert await chat.press(f"a:{a}") == "Додано в чергу"
+    assert "сьогодні о 09:00, якщо підтвердите план" in bot.edits[-1].text
+    assert "У черзі" in await chat.press(f"a:{a}")
+    assert await chat.press(f"x:{b}") == "Відхилено"
+    assert "Відхилено" in await chat.press(f"a:{b}")
+    assert [n.id for n in store.queue()] == [a]
+
+
+async def test_long_queue_warning(chat, bot, add):
+    for _ in range(12):
+        add()
+    await chat.press(f"a:{add('sent')}")
+    assert "вийде через 3 дн." in bot.edits[-1].text
+
+
+async def test_rubric(chat, store, bot, add):
+    n = add("sent")
+    await chat.press(f"m:{n}")
+    assert "✓ 💡 Історії людей" in buttons(bot.edits[-1])
+    await chat.press(f"r:{n}:sport")
+    assert store.get(n).rubric == "sport" and "🏆" in bot.edits[-1].text
+    await chat.press(f"r:{n}:unknown")
+    assert store.get(n).rubric == "sport"
+
+
+async def test_note_only_as_reply(chat, store, bot, add):
+    n = add("sent")
+    await chat.press(f"t:{n}")
+    prompt = bot.chat[-1]
+    assert prompt.text.startswith(PROMPT.format(n))
+    await chat.write("Просто текст")
+    assert store.get(n).editor_note is None
+    await chat.write("я" * 501, reply_to=prompt)
+    assert store.get(n).editor_note is None and "Задовго" in bot.chat[-1].text
+    await chat.write("Перший", reply_to=prompt)
+    await chat.write("Другий", reply_to=prompt)
+    assert store.get(n).editor_note == "Другий"
+
+
+@pytest.mark.parametrize("data", ["", "a:", "a:1:2", "a:999", "q:1", "ok:2027-01-11:0", "ok:2027-13-99:4", "ps:x", "go:2020-01-01"])
+async def test_damaged_buttons(chat, store, add, data):
+    n = add("sent")
+    assert await chat.press(data)
+    assert store.get(n).status == "sent" and store.plan(__import__("datetime").date(2027, 1, 11)) is None
+
+
+async def test_stranger_gets_silence(chat, store, bot, add):
+    n = add("sent")
+    await chat.write("/start", user=5)
+    await chat.write("Сьогодні пауза", user=5)
+    await chat.press(f"a:{n}", user=5)
+    assert bot.sent == [] and bot.edits == [] and chat.answers == []
+    assert store.get(n).status == "sent"
+
+
+@pytest.mark.parametrize("command", ["/start", "/plan", "/collect", "/pending", "/queue", "/filtered", "/status", "/help@x_bot"])
+async def test_commands_answer(chat, bot, add, clock, command):
+    add("sent"), add(), add("filtered", filter_reason="Війна: «зсу»", article_check=None)
+    clock.at("2027-01-11 08:00")
+    await chat.write(command)
+    assert bot.chat and "Такої команди" not in bot.chat[-1].text
+
+
+async def test_filtered_shows_reason(chat, bot, add):
+    add("filtered", filter_reason="Війна: «зсу»", article_check=None, title="Заголовок")
+    await chat.write("/filtered")
+    assert "Заголовок" in bot.chat[-1].text and "Війна: «зсу»" in bot.chat[-1].text
+
+
+async def test_busy_collection(chat, bot, collector):
+    collector.busy = True
+    await chat.write("/collect")
+    assert bot.chat[-1].text == "Збір уже триває."
+
+
+async def test_messages_fit_telegram_limit(chat, bot, store, add, clock):
+    long = "Дуже довгий заголовок " * 40
+    for _ in range(30):
+        add(title=long), add("filtered", filter_reason="Р" * 200, article_check=None, title=long)
+    clock.at("2027-01-11 08:00")
+    for command in ("/plan", "/queue", "/filtered"):
+        await chat.write(command)
+        from ogn.post import visible_length
+
+        assert visible_length(bot.chat[-1].text) <= 4096
+
+
+@pytest.mark.parametrize("text", ["Сьогодні пауза", "сьогодні  пауза!", "/pause", "/pause@ogn_bot"])
+async def test_pause_phrases(chat, planner, text):
+    await chat.write(text)
+    assert planner.plan().status == "paused"
+
+
+async def test_old_pause_does_not_stop_today(chat, planner, bot, clock):
+    await chat.write("Сьогодні пауза", sent_at=clock() - timedelta(days=1))
+    assert planner.plan() is None and "уже минула" in bot.chat[-1].text
+
+
+async def test_plan_buttons(chat, editor, planner, store, bot, add, clock):
+    ids = [add() for _ in range(6)]
+    clock.at("2027-01-11 08:00")
+    await editor.morning()
+    await editor.morning()
+    assert len(bot.chat) == 1
+    offered = buttons(bot.chat[0])
+    assert offered["✅ Публікуємо"] == "ok:2027-01-11:4"
+    assert offered["Публікуємо до 6 новин"] == "ok:2027-01-11:6"
+    await chat.press(f"d:{ids[0]}")
+    assert store.get(ids[0]).status == "rejected"
+    assert await chat.press("ok:2027-01-11:4") == "План підтверджено"
+    assert await chat.press("ok:2027-01-11:4") == "Цей план уже не діє"
+    assert store.get(ids[1]).planned_at and "Підтверджено" in bot.edits[-1].text
+    clock.at("2027-01-12 08:00")
+    assert await chat.press("ps:2027-01-11") == "Це план за інший день"
