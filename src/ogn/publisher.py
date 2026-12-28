@@ -13,7 +13,7 @@ from telegram.error import BadRequest, Forbidden, InvalidToken, RetryAfter, Tele
 
 from ogn.config import KYIV, Config
 from ogn.planner import GRACE, DayPlanner
-from ogn.post import PostTooLong, render_post
+from ogn.post import NoDescription, PostTooLong, render_post
 from ogn.store import News, Store
 
 log = logging.getLogger(__name__)
@@ -94,7 +94,7 @@ class Publisher:
     async def _send(self, news: News) -> tuple[Outcome, str, int | None]:
         try:
             text = render_post(news, self._cfg.rubric(news.rubric))
-        except (PostTooLong, StopIteration) as e:
+        except (NoDescription, PostTooLong, StopIteration) as e:
             return Outcome.BAD_CONTENT, str(e) or "рубрики більше немає в налаштуваннях", None
         try:
             message = await self._bot.send_message(

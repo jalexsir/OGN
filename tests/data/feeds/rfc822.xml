@@ -4,7 +4,7 @@
 <description><![CDATA[<p>The post Учні з’ясували appeared first on <a href="https://a.example">#ШОТАМ</a>.</p> <p>Школярі виростили найвищий сонях в області.</p>]]></description>
 <category>Наука</category><pubDate>Mon, 11 Jan 2027 06:00:00 +0200</pubDate></item>
 <item><title>Обстріл пошкодив бібліотеку</title><link>https://a.example/2</link><description>Опис події у місті</description><pubDate>Mon, 11 Jan 2027 05:00:00 +0200</pubDate></item>
-<item><title>Давня добра історія про хліб і їжаків</title><link>https://a.example/3</link><description/><pubDate>Fri, 01 Jan 2027 05:00:00 +0200</pubDate></item>
-<item><title>Історія без дати про їжаків</title><link>https://a.example/4</link><description/></item>
+<item><title>Давня добра історія про хліб і їжаків</title><link>https://a.example/3</link><description>Їжаки прийшли до пекарні.</description><pubDate>Fri, 01 Jan 2027 05:00:00 +0200</pubDate></item>
+<item><title>Історія без дати про їжаків</title><link>https://a.example/4</link><description>Їжаки оселилися в саду.</description></item>
 <item><title>Погане посилання</title><link>javascript:alert(1)</link></item>
 </channel></rss>

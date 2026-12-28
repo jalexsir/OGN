@@ -11,7 +11,7 @@ from ogn.editor import Editor
 from ogn.planner import DayPlanner
 from ogn.store import Store
 
-ITEM = "<item><title>{}</title><link>https://shotam.info/{}</link><description/><pubDate>Mon, 11 Jan 2027 06:00:00 +0200</pubDate></item>"
+ITEM = "<item><title>{}</title><link>https://shotam.info/{}</link><description>Приємна новина.</description><pubDate>Mon, 11 Jan 2027 06:00:00 +0200</pubDate></item>"
 FEED = "<rss version='2.0'><channel><title>x</title>{}</channel></rss>".format(
     ITEM.format("Школярка виростила рідкісну орхідею", 1)
     + ITEM.format("Містяни відкрили бібліотеку під липами", 2)

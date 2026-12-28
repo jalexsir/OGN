@@ -10,7 +10,7 @@ TOKEN = "123456:" + "a" * 35
 def test_channel_file_is_valid(raw_config):
     cfg = parse_config(raw_config)
     assert [f"{t:%H:%M}" for t in cfg.slots] == ["09:00", "13:00", "17:00", "21:00"]
-    assert len(cfg.active_sources) == 9
+    assert len(cfg.active_sources) == 8
     assert {r.key for r in cfg.rubrics} == {"science", "sport", "culture", "people", "nature"}
 
 

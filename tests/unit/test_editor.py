@@ -38,6 +38,15 @@ async def test_publish_and_reject(chat, store, bot, add):
     assert [n.id for n in store.queue()] == [a]
 
 
+async def test_old_news_without_description_needs_text(chat, store, bot, add):
+    n = add("sent", summary="")
+    assert "Немає опису" in await chat.press(f"a:{n}")
+    assert store.get(n).status == "sent"
+    await chat.press(f"t:{n}")
+    await chat.write("Мій текст", reply_to=bot.chat[-1])
+    assert await chat.press(f"a:{n}") == "Додано в чергу"
+
+
 async def test_long_queue_warning(chat, bot, add):
     for _ in range(12):
         add()

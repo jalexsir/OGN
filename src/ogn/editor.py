@@ -21,6 +21,7 @@ from telegram.error import BadRequest, TelegramError
 from ogn.collector import Collector
 from ogn.config import KYIV, Config
 from ogn.planner import DayPlanner
+from ogn.post import description, excerpt
 from ogn.publisher import Outcome
 from ogn.store import News, Store
 from ogn.text import normalize
@@ -184,6 +185,8 @@ class Editor:
             changed = self._cfg.has_rubric(key) and store.set_rubric(news.id, key)
             answer = "Рубрику змінено"
         elif act == "a":
+            if news.status == "sent" and not description(news):
+                return "Немає опису: спершу додайте свій текст"
             changed = store.approve(news.id)
             answer = "Додано в чергу"
         elif act == "x":
@@ -223,8 +226,9 @@ class Editor:
 
     def card_text(self, news: News) -> str:
         lines = [f"<b>{esc(news.title)}</b>"]
-        if news.summary:
-            lines.append(esc(news.summary, 500))
+        # Редактор бачить той самий опис, який вийде в каналі.
+        if not news.editor_note:
+            lines.append(html.escape(excerpt(news.summary)) or "⚠️ немає опису: без вашого тексту новина не вийде")
         when = local(news.published_at, "%d.%m %H:%M") if news.published_at else "дата невідома"
         lines.append(f'<a href="{html.escape(news.link)}">{esc(news.source_name)}</a> · {when}')
         if news.article_check == "warning":
@@ -235,7 +239,7 @@ class Editor:
             rubric = self._cfg.rubric(news.rubric)
             lines.append(f"Рубрика: {rubric.emoji} {esc(rubric.name)}")
         if news.editor_note:
-            lines.append("Ваш текст: " + esc(news.editor_note, NOTE_LIMIT))
+            lines.append("Ваш текст замість опису: " + esc(news.editor_note, NOTE_LIMIT))
         if news.status != "sent" and news.status != "pending":
             lines.append(f"<b>{self._state(news)}</b>")
         return "\n\n".join(lines)
@@ -437,7 +441,7 @@ class Editor:
             text = f"⚠️ Невідомо, чи вийшла новина {title}. Перевірте канал."
             keyboard = InlineKeyboardMarkup([[button("Вийшов", f"p:{news.id}"), button("Повторити", f"n:{news.id}")]])
         elif outcome is Outcome.BAD_CONTENT:
-            text = f"❌ Telegram не прийняв новину {title}: {esc(detail)}. Її вилучено з черги."
+            text = f"❌ Новина {title} не може вийти: {esc(detail)}. Її вилучено з черги."
         elif outcome is Outcome.REFUSED:
             text = f"⚠️ Канал не прийняв новину {title}: {esc(detail)}. Вона лишилася в черзі. Перевірте права службового бота."
         else:

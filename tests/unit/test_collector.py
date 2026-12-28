@@ -49,6 +49,14 @@ def test_wordpress_line_and_entities():
     assert clean("з&#8217;їзд &amp;laquo;Їжак&amp;raquo;") == "з’їзд «Їжак»"
 
 
+def test_wordpress_line_in_russian_and_ukrainian():
+    assert clean("Опис […] Сообщение Як Кюрі відкрили радій появились сначала на Universe Space Tech .") == "Опис […]"
+    assert clean("<p>Опис […]</p>\n<p>Повідомлення <a>Багато ще зим?</a> з&#039;явилось спочатку на <a>Ukraїner</a>.</p>") == "Опис […]"
+    assert clean("Повідомлення вчених вразило всіх. Повідомлення Назва з'явилось спочатку на Сайт.") == "Повідомлення вчених вразило всіх."
+    untouched = "Повідомлення про рекорд з'явилось спочатку на сайті міста, а потім його підхопили видання з усієї країни й світу."
+    assert clean(untouched) == untouched
+
+
 def test_parsing(site, clock):
     entries = parse_feed(site.feeds["a.example"], clock())
     assert [e.link for e in entries] == [f"https://a.example/{i}" for i in (1, 2, 3, 4)]
@@ -89,6 +97,13 @@ async def test_one_broken_source_does_not_stop_others(make, store, site):
     summary = await make().collect()
     assert summary.failed == ["Перше"] and summary.passed == 1
     assert store.source("a").failing_since and not store.source("a").first_run_done
+
+
+async def test_news_without_description_is_filtered(make, store, site):
+    site.feeds["b.example"] = site.feeds["b.example"].replace("<description>Спортсменка перемогла у фіналі.</description>".encode(), b"<description/>")
+    summary = await make(B).collect()
+    assert (summary.filtered, summary.passed) == (1, 0)
+    assert store.with_status("filtered")[0].filter_reason == "Немає опису"
 
 
 async def test_round_robin(make, add, clock):

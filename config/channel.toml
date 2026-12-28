@@ -80,14 +80,6 @@ enabled = true
 max_per_run = 2
 default_rubric = "science"
 
-[[sources]]
-id = "up_life"
-name = "УП Життя"
-url = "https://life.pravda.com.ua/rss/"
-enabled = true
-max_per_run = 3
-default_rubric = "people"
-
 # --- Рубрики: перша, у якої збіглася категорія новини ---
 
 [[rubrics]]

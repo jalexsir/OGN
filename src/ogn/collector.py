@@ -15,6 +15,7 @@ import httpx
 from ogn.article import ArticleChecker, fetch_limited
 from ogn.config import Config, Source
 from ogn.content_filter import ContentFilter
+from ogn.post import excerpt
 from ogn.store import NewItem, News, Store
 from ogn.text import normalize
 
@@ -23,7 +24,15 @@ log = logging.getLogger(__name__)
 MAX_FEED_BYTES = 10_000_000
 FEED_TIMEOUT = 40
 ALERT_AFTER = timedelta(hours=24)
+NO_DESCRIPTION = "Немає опису"
 _WORDPRESS = re.compile(r"\s*The post .*? appeared first on .*?\.(?=\s|$)", re.S)
+# Те саме російською й українською, лише в кінці опису. Початок шукаємо від найближчого
+# до кінця слова «Повідомлення», щоб не зачепити його в самому описі.
+_WORDPRESS_LOCAL = re.compile(
+    r"\s*\b(?:Сообщение|Повідомлення)\s(?:(?!\b(?:Сообщение|Повідомлення)\s).)*?"
+    r"\s(?:появил(?:ся|ась|ось|ись) сначала|з['’ʼ]явил(?:ась|ось|ись|ися|ася|ося) спочатку) на .{1,60}$",
+    re.S,
+)
 
 
 @dataclass(frozen=True)
@@ -46,7 +55,8 @@ class Summary:
 def clean(value: str) -> str:
     value = re.sub(r"<[^>]+>", " ", value)
     value = re.sub(r"<[^>]+>", " ", html.unescape(html.unescape(value)))
-    return re.sub(r"\s+", " ", _WORDPRESS.sub(" ", value)).strip()
+    value = re.sub(r"\s+", " ", _WORDPRESS.sub(" ", value)).strip()
+    return _WORDPRESS_LOCAL.sub("", value)
 
 
 def parse_feed(body: bytes, now: datetime) -> list[Entry]:
@@ -131,6 +141,8 @@ class Collector:
         if skip:
             return NewItem(**base, status="skipped")
         reason = self._filter.reject_reason(entry.title, entry.summary, entry.categories)
+        if not reason and not excerpt(entry.summary):
+            reason = NO_DESCRIPTION
         if reason:
             return NewItem(**base, status="filtered", filter_reason=reason)
         check = await self._checker.check(entry.link)

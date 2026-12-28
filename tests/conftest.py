@@ -106,7 +106,7 @@ def add(store, clock):
         n = next(numbers)
         values = dict(
             link=f"https://example.com/{n}", source_id="shotam", source_name="ШоТам", title=f"Добра новина {n}",
-            article_check="clean", rubric="people", status="filtered" if status == "filtered" else "pending",
+            summary="Короткий опис.", article_check="clean", rubric="people", status="filtered" if status == "filtered" else "pending",
         ) | fields
         news_id = store.add(NewItem(**values), clock())
         if status in ("sent", "queued"):

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Спорт</title><link>https://b.example</link><description/>
-<item><title>Українка виграла золото чемпіонату Європи</title><link>https://b.example/1</link><description/><category>Спорт</category><pubDate>2027-01-11T06:30:00+02:00</pubDate></item>
-<item><title>Стаття з майбутнього про їжаків</title><link>https://b.example/2</link><description/><pubDate>2031-01-11T06:30:00+02:00</pubDate></item>
+<item><title>Українка виграла золото чемпіонату Європи</title><link>https://b.example/1</link><description>Спортсменка перемогла у фіналі.</description><category>Спорт</category><pubDate>2027-01-11T06:30:00+02:00</pubDate></item>
+<item><title>Стаття з майбутнього про їжаків</title><link>https://b.example/2</link><description>Їжаки готуються до весни.</description><pubDate>2031-01-11T06:30:00+02:00</pubDate></item>
 </channel></rss>
