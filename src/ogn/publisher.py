@@ -7,13 +7,13 @@ from datetime import datetime
 from enum import Enum
 
 import httpx
-from telegram import Bot, LinkPreviewOptions
+from telegram import Bot, LinkPreviewOptions, Message
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, Forbidden, InvalidToken, RetryAfter, TelegramError
 
 from ogn.config import KYIV, Config
 from ogn.planner import GRACE, DayPlanner
-from ogn.post import NoDescription, PostTooLong, render_post
+from ogn.post import NoDescription, PostTooLong, post_image, render_post
 from ogn.store import News, Store
 
 log = logging.getLogger(__name__)
@@ -97,12 +97,7 @@ class Publisher:
         except (NoDescription, PostTooLong, StopIteration) as e:
             return Outcome.BAD_CONTENT, str(e) or "рубрики більше немає в налаштуваннях", None
         try:
-            message = await self._bot.send_message(
-                chat_id=self._channel,
-                text=text,
-                parse_mode=ParseMode.HTML,
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
-            )
+            message, detail = await self._deliver(news, text)
         except RetryAfter:
             return Outcome.RETRY, "", None
         except BadRequest as e:
@@ -115,7 +110,27 @@ class Publisher:
                 return Outcome.RETRY, "", None
             log.warning("Невідомо, чи вийшов пост %s: %s", news.id, type(e).__name__)
             return Outcome.UNCERTAIN, "", None
-        return Outcome.PUBLISHED, "", message.message_id
+        return Outcome.PUBLISHED, detail, message.message_id
+
+    async def _deliver(self, news: News, text: str) -> tuple[Message, str]:
+        detail = ""
+        if image := post_image(news, self._cfg, text):
+            try:
+                message = await self._bot.send_photo(
+                    chat_id=self._channel, photo=image, caption=text, parse_mode=ParseMode.HTML
+                )
+                return message, ""
+            except BadRequest as e:
+                # Явна відмова: нічого не вийшло, тож текстовий пост не буде дублем.
+                log.warning("Telegram відхилив картинку новини %s: %s", news.id, e.message)
+                detail = f"без картинки, Telegram її відхилив: {e.message}"
+        message = await self._bot.send_message(
+            chat_id=self._channel,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        return message, detail
 
     async def _tell(self, news: News, outcome: Outcome, detail: str) -> None:
         try:

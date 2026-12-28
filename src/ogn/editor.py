@@ -1,9 +1,10 @@
 """Приватний чат редактора (contracts/editor-chat.md)."""
 
+import asyncio
 import html
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time
 
 from telegram import (
@@ -13,6 +14,7 @@ from telegram import (
     InlineKeyboardMarkup,
     LinkPreviewOptions,
     Message,
+    ReplyParameters,
     Update,
 )
 from telegram.constants import ParseMode
@@ -21,7 +23,7 @@ from telegram.error import BadRequest, TelegramError
 from ogn.collector import Collector
 from ogn.config import KYIV, Config
 from ogn.planner import DayPlanner
-from ogn.post import description, excerpt
+from ogn.post import NoDescription, PostTooLong, description, excerpt, fits_caption, render_post
 from ogn.publisher import Outcome
 from ogn.store import News, Store
 from ogn.text import normalize
@@ -34,6 +36,7 @@ _PROMPT_RE = re.compile(r"Текст для новини №(\d+)")
 _CALLBACK = re.compile(
     r"(?P<act>[axmtdpn]):(?P<id>\d{1,12})"
     r"|(?P<rub>r):(?P<rid>\d{1,12}):(?P<key>[a-z0-9_]{1,20})"
+    r"|(?P<img>i):(?P<iid>\d{1,12}):(?P<on>[01])"
     r"|(?P<ok>ok):(?P<okday>\d{4}-\d\d-\d\d):(?P<n>\d)"
     r"|(?P<day_act>ps|go):(?P<day>\d{4}-\d\d-\d\d)"
 )
@@ -85,6 +88,7 @@ class Editor:
         planner: DayPlanner,
         collector: Collector,
         clock: Callable[[], datetime],
+        load_image: Callable[[str], Awaitable[bytes]],
     ) -> None:
         self._bot = bot
         self._id = editor_id
@@ -94,6 +98,8 @@ class Editor:
         self._planner = planner
         self._collector = collector
         self._clock = clock
+        self._load_image = load_image
+        self._cards = asyncio.Lock()
         self._commands = {
             "start": self._help,
             "help": self._help,
@@ -159,9 +165,11 @@ class Editor:
             elif m["day_act"]:
                 answer = await self._day_action(m["day_act"], m["day"])
             else:
-                news = self._store.get(int(m["id"] or m["rid"]))
+                news = self._store.get(int(m["id"] or m["rid"] or m["iid"]))
                 if news:
-                    answer = await self._news_action(m["act"] or "r", news, m["key"], message_id)
+                    answer = await self._news_action(
+                        m["act"] or m["rub"] or m["img"], news, m["key"] or m["on"], message_id
+                    )
         try:
             await query.answer(answer)
         except BadRequest:
@@ -184,6 +192,9 @@ class Editor:
         if act == "r":
             changed = self._cfg.has_rubric(key) and store.set_rubric(news.id, key)
             answer = "Рубрику змінено"
+        elif act == "i":
+            changed = self._cfg.images_allowed(news.source_id) and store.set_image_off(news.id, key == "0")
+            answer = "Вийде без картинки" if key == "0" else "Картинку повернуто"
         elif act == "a":
             if news.status == "sent" and not description(news):
                 return "Немає опису: спершу додайте свій текст"
@@ -238,19 +249,37 @@ class Editor:
         if self._cfg.has_rubric(news.rubric or ""):
             rubric = self._cfg.rubric(news.rubric)
             lines.append(f"Рубрика: {rubric.emoji} {esc(rubric.name)}")
+        if mark := self._image_mark(news):
+            lines.append(mark)
         if news.editor_note:
             lines.append("Ваш текст замість опису: " + esc(news.editor_note, NOTE_LIMIT))
         if news.status != "sent" and news.status != "pending":
             lines.append(f"<b>{self._state(news)}</b>")
         return "\n\n".join(lines)
 
+    def _has_image(self, news: News) -> bool:
+        return news.image_file_id is not None and self._cfg.images_allowed(news.source_id)
+
+    def _image_mark(self, news: News) -> str:
+        if not self._has_image(news) or news.image_off:
+            return "без картинки"
+        try:
+            fits = fits_caption(render_post(news, self._cfg.rubric(news.rubric)))
+        except (NoDescription, PostTooLong, StopIteration):
+            return ""  # про таку ваду попереджають інші позначки або сама публікація
+        return "" if fits else "⚠️ текст задовгий для підпису: вийде без картинки"
+
     def _card_keyboard(self, news: News) -> InlineKeyboardMarkup | None:
         extra = [button("Рубрика", f"m:{news.id}"), button("✍️ Додати текст", f"t:{news.id}")]
+        rows = [extra]
+        if self._has_image(news):
+            title, on = ("🖼 Повернути картинку", 1) if news.image_off else ("🖼 Без картинки", 0)
+            rows.append([button(title, f"i:{news.id}:{on}")])
         if news.status in ("pending", "sent"):
             main = [button("✅ Публікувати", f"a:{news.id}"), button("❌ Відхилити", f"x:{news.id}")]
-            return InlineKeyboardMarkup([main, extra])
+            return InlineKeyboardMarkup([main, *rows])
         if news.status == "queued":
-            return InlineKeyboardMarkup([extra, [button("Прибрати", f"d:{news.id}")]])
+            return InlineKeyboardMarkup([*rows, [button("Прибрати", f"d:{news.id}")]])
         return None
 
     def _rubric_keyboard(self, news: News) -> InlineKeyboardMarkup:
@@ -264,15 +293,38 @@ class Editor:
     async def send_cards(self) -> int:
         """Показує редакторові нові новини."""
         sent = 0
-        for news in self._collector.candidates():
-            try:
-                message = await self._say(self.card_text(news), self._card_keyboard(news), quiet=self._is_night())
-            except TelegramError as e:
-                log.warning("Картку не надіслано: %s", type(e).__name__)
-                break  # новина лишається pending до наступного збору
-            self._store.mark_sent(news.id, message.message_id)
-            sent += 1
+        # Картинки завантажуються довго: без блокування /collect показав би ті самі новини вдруге.
+        async with self._cards:
+            for news in self._collector.candidates():
+                try:
+                    message = await self._send_card(news, quiet=self._is_night())
+                except TelegramError as e:
+                    log.warning("Картку не надіслано: %s", type(e).__name__)
+                    break  # новина лишається pending до наступного збору
+                self._store.mark_sent(news.id, message.message_id)
+                sent += 1
         return sent
+
+    async def _send_card(self, news: News, *, quiet: bool = False) -> Message:
+        image_id = await self._show_image(news)
+        news = self._store.get(news.id)
+        return await self._say(self.card_text(news), self._card_keyboard(news), quiet=quiet, reply_to=image_id)
+
+    async def _show_image(self, news: News) -> int | None:
+        """Показує картинку й запам'ятовує файл; будь-яка невдача означає картку без неї."""
+        if not self._cfg.images_allowed(news.source_id) or not (news.image_file_id or news.image_url):
+            return None
+        try:
+            photo = news.image_file_id or await self._load_image(news.image_url)
+            message = await self._bot.send_photo(
+                chat_id=self._id, photo=photo, disable_notification=True, read_timeout=20
+            )
+        except Exception as e:  # сайт, формат чи Telegram: новина важливіша за картинку
+            log.warning("Картинку новини %s не показано: %s", news.id, type(e).__name__)
+            return None
+        if message.photo and not news.image_file_id:
+            self._store.set_image(news.id, message.photo[-1].file_id)
+        return message.message_id
 
     def _is_night(self) -> bool:
         now = self._clock().astimezone(KYIV).time()
@@ -389,7 +441,7 @@ class Editor:
     async def _pending(self) -> None:
         waiting = self._store.with_status("sent", limit=10)
         for news in waiting:
-            message = await self._say(self.card_text(news), self._card_keyboard(news))
+            message = await self._send_card(news)
             self._store.set_message(news.id, message.message_id)
         await self._say(f"Без рішення: {self._store.count('sent')}. Ще не показано: {self._store.count('pending')}.")
 
@@ -437,6 +489,8 @@ class Editor:
         keyboard = None
         if outcome is Outcome.PUBLISHED:
             text = f"✅ Вийшла новина {title}{self._post_link(news)}"
+            if detail:
+                text += f"\n⚠️ {esc(detail)}"
         elif outcome is Outcome.UNCERTAIN:
             text = f"⚠️ Невідомо, чи вийшла новина {title}. Перевірте канал."
             keyboard = InlineKeyboardMarkup([[button("Вийшов", f"p:{news.id}"), button("Повторити", f"n:{news.id}")]])
@@ -467,13 +521,14 @@ class Editor:
 
     # --- надсилання ---
 
-    async def _say(self, text: str, keyboard=None, *, quiet: bool = False) -> Message:
+    async def _say(self, text: str, keyboard=None, *, quiet: bool = False, reply_to: int | None = None) -> Message:
         return await self._bot.send_message(
             chat_id=self._id,
             text=text,
             parse_mode=ParseMode.HTML,
             reply_markup=keyboard,
             disable_notification=quiet,
+            reply_parameters=ReplyParameters(reply_to, allow_sending_without_reply=True) if reply_to else None,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
 

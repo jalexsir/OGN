@@ -4,13 +4,14 @@ import asyncio
 import logging
 import sys
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import httpx
 from telegram import Update
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
-from ogn.article import USER_AGENT, ArticleChecker
+from ogn.article import USER_AGENT, ArticleChecker, load_image
 from ogn.backup import send_backup
 from ogn.collector import Collector
 from ogn.config import KYIV, Config, ConfigError, Secrets, load_config, parse_secrets, read_env
@@ -66,7 +67,7 @@ def build(cfg: Config, secrets: Secrets) -> Application:
         log.error("Помилка обробки", exc_info=context.error)
 
     app = Application.builder().token(secrets.bot_token).post_init(started).post_shutdown(stopped).build()
-    editor = Editor(app.bot, secrets.editor_id, secrets.channel_id, store, cfg, planner, collector, utc_now)
+    editor = Editor(app.bot, secrets.editor_id, secrets.channel_id, store, cfg, planner, collector, utc_now, partial(load_image, client))
     publisher = Publisher(app.bot, secrets.channel_id, store, planner, cfg, utc_now, editor.notify)
     app.add_handler(MessageHandler(filters.TEXT, editor.on_message))
     app.add_handler(CallbackQueryHandler(editor.on_callback))

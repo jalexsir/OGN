@@ -93,3 +93,14 @@ def test_secret_value_is_not_in_error():
     assert "таємниця" not in str(e.value)
     with pytest.raises(ConfigError, match="EDITOR_ID"):
         parse_secrets({"BOT_TOKEN": TOKEN, "EDITOR_ID": "я", "CHANNEL_ID": "@onlygnua"})
+
+
+def test_images_are_on_unless_switched_off(raw_config):
+    first, second = raw_config["sources"][:2]
+    first["images"] = False
+    cfg = parse_config(raw_config)
+    assert not cfg.images_allowed(first["id"]) and cfg.images_allowed(second["id"])
+    assert not cfg.images_allowed("вилучене")
+    first["images"] = "так"
+    with pytest.raises(ConfigError, match=r"sources\[0\]\.images"):
+        parse_config(raw_config)

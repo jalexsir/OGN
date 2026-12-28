@@ -116,3 +116,37 @@ async def test_round_robin(make, add, clock):
     assert len(c.candidates()) == 10
     c = make(max_candidates=2)
     assert [n.source_id for n in c.candidates()] == ["a", "b"]
+
+
+IMAGE_FEED = """<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel>
+<item><title>Перша добра новина міста</title><link>https://a.example/1</link><description>Приємний опис новини.</description>
+  <enclosure url="https://a.example/1.jpg" type="image/jpeg" length="1"/><media:content url="https://a.example/other.jpg"/></item>
+<item><title>Друга добра новина міста</title><link>https://a.example/2</link><description>Приємний опис новини.</description>
+  <enclosure url="https://a.example/2.mp3" type="audio/mpeg" length="1"/><media:content url="/2.jpg" medium="image"/></item>
+<item><title>Третя добра новина міста</title><link>https://a.example/3</link>
+  <description>Приємний опис новини. &lt;img src="https://a.example/inline.jpg"&gt;</description>
+  <media:content url="https://a.example/3.mp4" medium="video"/></item>
+</channel></rss>""".encode()
+
+
+def test_images_in_feed(clock):
+    assert [e.image for e in parse_feed(IMAGE_FEED, clock())] == ["https://a.example/1.jpg", "https://a.example/2.jpg", None]
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_image_from_feed_or_page(make, store, site, allowed):
+    article = "Це докладна та приємна розповідь про місто, людей і їхні добрі справи. " * 4
+
+    def pages(request):
+        if request.url.path == "/feed":
+            return httpx.Response(200, content=IMAGE_FEED)
+        head = '<meta property="og:image" content="/page.jpg">'
+        return httpx.Response(200, html=f"<html><head>{head}</head><body><article><p>{article}</p></article></body></html>")
+
+    collector = make(replace(A, images=allowed))
+    collector._client = collector._checker._client = httpx.AsyncClient(transport=httpx.MockTransport(pages))
+    store.source_succeeded("a", collector._clock())
+    await collector.collect()
+    found = [n.image_url for n in store.with_status("pending")]
+    names = ["1.jpg", "2.jpg", "page.jpg"]
+    assert found == ([f"https://a.example/{n}" for n in names] if allowed else [None] * 3)

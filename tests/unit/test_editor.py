@@ -153,3 +153,76 @@ async def test_plan_buttons(chat, editor, planner, store, bot, add, clock):
     assert store.get(ids[1]).planned_at and "Підтверджено" in bot.edits[-1].text
     clock.at("2027-01-12 08:00")
     assert await chat.press("ps:2027-01-11") == "Це план за інший день"
+
+
+IMAGE = "https://e.com/1.jpg"
+
+
+async def test_image_comes_before_card(editor, bot, store, add, images):
+    n = add("pending", image_url=IMAGE)
+    await editor.send_cards()
+    photo, card = bot.chat
+    assert photo.sent_photo == b"jpeg" and photo.disable_notification
+    assert card.reply_parameters.message_id == photo.message_id
+    assert "без картинки" not in card.text and buttons(card)["🖼 Без картинки"] == f"i:{n}:0"
+    assert store.get(n).image_file_id == f"file-{photo.message_id}"
+    images.clear()  # повторний показ не завантажує файл знову
+    await editor._pending()
+    assert bot.chat[2].sent_photo == store.get(n).image_file_id
+
+
+@pytest.mark.parametrize("problem", ["none", "download", "telegram", "source"])
+async def test_card_without_image(editor, bot, store, add, images, cfg, problem):
+    n = add("pending", image_url=None if problem == "none" else IMAGE, source_id="вилучене" if problem == "source" else "shotam")
+    if problem == "download":
+        images.clear()
+    bot.refuse_images = problem == "telegram"
+    assert await editor.send_cards() == 1
+    (card,) = bot.chat
+    assert "без картинки" in card.text and not any("🖼" in b for b in buttons(card))
+    assert store.get(n).image_file_id is None and store.get(n).status == "sent"
+
+
+async def test_switch_image(chat, store, bot, add):
+    n = add("sent")
+    assert await chat.press(f"i:{n}:0") == "чекає рішення"  # картинки немає
+    store.set_image(n, "file")
+    assert await chat.press(f"i:{n}:0") == "Вийде без картинки"
+    assert store.get(n).image_off and "без картинки" in bot.edits[-1].text
+    await chat.press(f"a:{n}")
+    assert await chat.press(buttons(bot.edits[-1])["🖼 Повернути картинку"]) == "Картинку повернуто"
+    assert not store.get(n).image_off and store.get(n).status == "queued"
+    await chat.press(f"d:{n}")
+    assert "Відхилено" in await chat.press(f"i:{n}:0")
+    assert await chat.press(f"i:{n}:2") == "Ця кнопка вже не діє"
+
+
+async def test_long_caption_warning(editor, store, add):
+    n = add("sent", title="я" * 1100)
+    store.set_image(n, "file")
+    assert "задовгий для підпису" in editor.card_text(store.get(n))
+
+
+async def test_simultaneous_sending_shows_each_news_once(editor, bot, add):
+    import asyncio
+
+    add("pending", image_url=IMAGE), add("pending", image_url=IMAGE)
+    release = asyncio.Event()
+
+    async def slow(_):
+        await release.wait()
+        return b"jpeg"
+
+    editor._load_image = slow
+    both = asyncio.gather(editor.send_cards(), editor.send_cards())
+    await asyncio.sleep(0)
+    release.set()
+    assert sorted(await both) == [0, 2]
+    assert len([m for m in bot.chat if m.reply_markup]) == 2
+
+
+async def test_rejected_image_is_reported(editor, bot, store, add):
+    from ogn.publisher import Outcome
+
+    await editor.notify(store.get(add()), Outcome.PUBLISHED, "без картинки, Telegram її відхилив: x")
+    assert "✅" in bot.chat[0].text and "Telegram її відхилив" in bot.chat[0].text

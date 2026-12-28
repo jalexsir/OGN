@@ -1,9 +1,11 @@
-"""Текст статті зі сторінки джерела (research.md R5). Текст не зберігається."""
+"""Текст статті й головна картинка зі сторінки джерела (research.md R5, R5a). Текст не зберігається."""
 
 import asyncio
+import html
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 import trafilatura
@@ -15,6 +17,10 @@ log = logging.getLogger(__name__)
 USER_AGENT = "Mozilla/5.0 (compatible; rss-reader)"
 MAX_PAGE_BYTES = 5_000_000
 MIN_TEXT = 80
+MAX_IMAGE_BYTES = 10_000_000  # ліміт Telegram для фото
+IMAGE_TIMEOUT = 20
+_META = re.compile(r"<meta\b[^>]*>", re.I)
+_ATTRIBUTE = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 # Посилання на інші новини й прохання про підтримку: вони не про цю статтю.
 _ASIDE = re.compile(r"^\W*(нагада(ємо|єм)|читайте також|дивіться також|раніше (ми )?(писали|повідомлял\w*)|до теми|новини читомо є трекером)\b", re.I)
 
@@ -23,6 +29,7 @@ _ASIDE = re.compile(r"^\W*(нагада(ємо|єм)|читайте також|�
 class ArticleCheck:
     status: str
     terms: tuple[str, ...] = ()
+    image: str | None = None
 
 
 UNAVAILABLE = ArticleCheck("unavailable")
@@ -31,6 +38,28 @@ UNAVAILABLE = ArticleCheck("unavailable")
 def extract_text(page: str) -> str:
     text = trafilatura.extract(page, include_comments=False) or ""
     return "\n".join(line for line in text.splitlines() if line.strip() and not _ASIDE.match(line))
+
+
+def web_address(value: str | None, base: str) -> str | None:
+    """Повна адреса http(s) або None, якщо значення непридатне."""
+    if not value or not value.strip():
+        return None
+    try:
+        url = urljoin(base, value.strip())
+        parts = urlsplit(url)
+        return url if parts.scheme in ("http", "https") and parts.hostname else None
+    except ValueError:
+        return None
+
+
+def main_image(page: str, base: str) -> str | None:
+    """Адреса з og:image; картинки з тексту статті не розглядаються."""
+    for tag in _META.findall(page):
+        attrs = {name.lower(): html.unescape(a or b) for name, a, b in _ATTRIBUTE.findall(tag)}
+        if (attrs.get("property") or attrs.get("name") or "").lower() in ("og:image", "og:image:url"):
+            if url := web_address(attrs.get("content"), base):
+                return url
+    return None
 
 
 async def fetch_limited(client: httpx.AsyncClient, url: str, limit: int) -> tuple[bytes, str | None]:
@@ -42,6 +71,12 @@ async def fetch_limited(client: httpx.AsyncClient, url: str, limit: int) -> tupl
             if len(body) > limit:
                 raise ValueError("відповідь завелика")
         return bytes(body), response.charset_encoding
+
+
+async def load_image(client: httpx.AsyncClient, url: str) -> bytes:
+    async with asyncio.timeout(IMAGE_TIMEOUT):
+        body, _ = await fetch_limited(client, url, MAX_IMAGE_BYTES)
+    return body
 
 
 class ArticleChecker:
@@ -60,11 +95,12 @@ class ArticleChecker:
                         page = body.decode(charset or "utf-8", errors="replace")
                     except LookupError:
                         page = body.decode("utf-8", errors="replace")
+                    image = main_image(page, url)
                     text = await asyncio.to_thread(extract_text, page)
             except Exception as e:  # будь-яка вада сторінки — привід перевірити вручну
                 log.warning("Статтю не прочитано: %s (%s)", url, type(e).__name__)
                 return UNAVAILABLE
         terms = self._filter.black_terms(text)
         if terms:
-            return ArticleCheck("warning", terms)
-        return ArticleCheck("clean") if len(text) >= MIN_TEXT else UNAVAILABLE
+            return ArticleCheck("warning", terms, image)
+        return replace(ArticleCheck("clean") if len(text) >= MIN_TEXT else UNAVAILABLE, image=image)

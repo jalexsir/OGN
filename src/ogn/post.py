@@ -3,10 +3,11 @@
 import html
 import re
 
-from ogn.config import Rubric
+from ogn.config import Config, Rubric
 from ogn.store import News
 
 MAX_LENGTH = 4096
+CAPTION_LIMIT = 1024
 DESCRIPTION_LIMIT = 400
 # Стрічки обривають опис на «[…]» або «...»; після «[…]» буває лише службовий рядок сайту.
 _CUT_OFF = re.compile(r"\s*\[(?:…|\.\.\.)\].*$|\s*(?:…|\.\.\.)$", re.S)
@@ -58,3 +59,14 @@ def render_post(news: News, rubric: Rubric) -> str:
     if visible_length(text) > MAX_LENGTH:
         raise PostTooLong("пост довший за 4096 символів")
     return text
+
+
+def fits_caption(text: str) -> bool:
+    return visible_length(text) <= CAPTION_LIMIT
+
+
+def post_image(news: News, cfg: Config, text: str) -> str | None:
+    """Файл, який вийде з постом: лише показаний редакторові й дозволений (data-model.md)."""
+    if news.image_off or not cfg.images_allowed(news.source_id) or not fits_caption(text):
+        return None
+    return news.image_file_id

@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS source_state (
     alerted INTEGER NOT NULL DEFAULT 0 CHECK (alerted IN (0, 1))
 );
 """
+# Поля, додані після першого випуску: так їх отримують і нова, і наявна база.
+_ADDED_COLUMNS = {
+    "image_url": "TEXT CHECK (image_url LIKE 'http://%' OR image_url LIKE 'https://%')",
+    "image_file_id": "TEXT",
+    "image_off": "INTEGER NOT NULL DEFAULT 0 CHECK (image_off IN (0, 1))",
+}
 _TRACKING = {"fbclid", "gclid"}
 
 
@@ -69,6 +75,7 @@ class NewItem:
     article_check: str | None = None
     article_terms: tuple[str, ...] = ()
     rubric: str | None = None
+    image_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +101,9 @@ class News:
     planned_at: datetime | None
     channel_message_id: int | None
     posted_at: datetime | None
+    image_url: str | None
+    image_file_id: str | None
+    image_off: bool
 
 
 @dataclass(frozen=True)
@@ -149,6 +159,10 @@ class Store:
         self._db.execute("PRAGMA journal_mode = WAL")
         self._db.execute("PRAGMA synchronous = FULL")
         self._db.executescript(SCHEMA)
+        present = {row["name"] for row in self._db.execute("PRAGMA table_info(news)")}
+        for name, kind in _ADDED_COLUMNS.items():
+            if name not in present:
+                self._db.execute(f"ALTER TABLE news ADD COLUMN {name} {kind}")
 
     def close(self) -> None:
         self._db.close()
@@ -179,6 +193,7 @@ class Store:
             data[key] = _dt(data[key])
         for key in ("categories", "article_terms"):
             data[key] = tuple(json.loads(data[key]))
+        data["image_off"] = bool(data["image_off"])
         return News(**data)
 
     def known(self, link: str) -> bool:
@@ -188,13 +203,13 @@ class Store:
         """Додає новину; None, якщо таке посилання вже є."""
         cur = self._db.execute(
             """INSERT INTO news (link, link_key, source_id, source_name, title, summary, categories,
-                   published_at, collected_at, status, filter_reason, article_check, article_terms, rubric)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (link_key) DO NOTHING""",
+                   published_at, collected_at, status, filter_reason, article_check, article_terms, rubric, image_url)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (link_key) DO NOTHING""",
             (
                 item.link, link_key(item.link), item.source_id, item.source_name, item.title, item.summary,
                 json.dumps(item.categories, ensure_ascii=False), _ts(item.published_at), _ts(now), item.status,
                 item.filter_reason, item.article_check, json.dumps(item.article_terms, ensure_ascii=False),
-                item.rubric,
+                item.rubric, item.image_url,
             ),
         )
         return cur.lastrowid if cur.rowcount == 1 else None
@@ -234,6 +249,18 @@ class Store:
     def set_note(self, news_id: int, note: str) -> bool:
         cur = self._db.execute(
             "UPDATE news SET editor_note = ? WHERE id = ? AND status IN ('sent','queued')", (note, news_id)
+        )
+        return cur.rowcount == 1
+
+    def set_image(self, news_id: int, file_id: str) -> None:
+        """Запам'ятовує файл, який побачив редактор."""
+        self._db.execute("UPDATE news SET image_file_id = ? WHERE id = ?", (file_id, news_id))
+
+    def set_image_off(self, news_id: int, off: bool) -> bool:
+        cur = self._db.execute(
+            """UPDATE news SET image_off = ? WHERE id = ? AND status IN ('sent','queued')
+               AND image_file_id IS NOT NULL""",
+            (int(off), news_id),
         )
         return cur.rowcount == 1
 

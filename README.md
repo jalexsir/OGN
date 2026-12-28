@@ -23,12 +23,30 @@ uv run python -m ogn
 
 ## Щоденна робота
 
-- Нові новини приходять із кнопками «Публікувати» й «Відхилити».
+- Нові новини приходять із кнопками «Публікувати» й «Відхилити», а перед карткою — картинка зі статті, якщо вона є. «Без картинки» прибирає її з поста.
+- Щоб вимкнути картинки для джерела, додайте йому `images = false` у `config/channel.toml`.
 - О 08:00 приходить план дня. Натисніть «Публікуємо».
 - «Сьогодні пауза» зупиняє канал до кінця дня.
 - `/start` показує всі команди.
 
 Години, джерела, рубрики й заборонені слова — у `config/channel.toml`. Зміни діють після перезапуску.
+
+## Джерела новин
+
+Новини для каналу надходять із 8 відкритих RSS-стрічок, без ключів і авторизації. Чинний перелік — у `config/channel.toml`; числа й приклади нижче — стан на 2026-12-28.
+
+| # | Джерело | Теми | RSS-стрічка (GET) | Пройшли фільтр / усього | Приклад новини |
+|---|---|---|---|---|---|
+| 1 | ШоТам | люди, суспільство | https://shotam.info/feed/ | 4 / 6 | [Рекорд України: колекція значків із Франком](https://shotam.info/zbyrav-ponad-21-rik-istoryk-ustanovyv-rekord-ukrainy-z-kolektsiieiu-znachkiv-i-medaley-iz-frankom-foto/) |
+| 2 | Рубрика | люди, рішення | https://rubryka.com/feed/ | 2 / 10 | [«Рубрика» знову в Білому списку медіа](https://rubryka.com/2026/12/28/rubryka-znovu-uvijshla-do-bilogo-spysku-najyakisnishyh-ukrayinskyh-onlajn-media/) |
+| 3 | Читомо | книжки, культура | https://chytomo.com/feed/ | 4 / 12 | [The Times назвала найкращі книжки 2026 року](https://chytomo.com/the-times-nazvala-najkrashchi-knyzhky-2026-roku/) |
+| 4 | Куншт | наука, культура | https://kunsht.com.ua/feed/ | 31 / 50 | [Якими були різдвяні смаколики](https://www.kunsht.com.ua/articles/tradytsiini-ukrainski-rizdviani-stravy) |
+| 5 | LB.ua | культура | https://lb.ua/rss/ukr/culture.xml | 20 / 40 | [Хід козою: символ наступного року](https://lb.ua/culture/2026/12/27/790442_hid_kozoyu_scho_mi_znaiemo_pro.html) |
+| 6 | Ukraїner | культура, лонгріди | https://www.ukrainer.net/feed/ | 2 / 10 | [Вулиці Косова. Фотопрогулянка](https://www.ukrainer.net/vulytsi-kosova/) |
+| 7 | nauka.ua | наука | https://nauka.ua/rss | 18 / 26 | [Кріт виліз на три метри по водостічній трубі](https://nauka.ua/news/krit-viliz-na-tri-metri-vgoru-po-vodostichnij-trubi-dlya-vtechi-vid-lyudej) |
+| 8 | Universe Magazine | космос, наука | https://universemagazine.com/feed/ | 10 / 10 | [Найменша у світі ялинка з 56 атомів](https://universemagazine.com/najmenshu-u-sviti-rizdvyanu-yalynku-stvoryly-z-56-atomiv/) |
+
+Щоб перевірити стрічку вручну, відкрийте її адресу в браузері або надішліть `GET` у Postman: має прийти `200` і XML, де кожна новина — окремий `<item>`.
 
 ## Перевірки
 

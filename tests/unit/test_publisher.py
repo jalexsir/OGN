@@ -133,3 +133,60 @@ async def test_only_one_publication_at_a_time(publisher, bot, add, day):
     bot.on_channel_send = publisher.tick
     await publisher.tick()
     assert len(bot.posts) == 1
+
+
+@pytest.fixture
+def pictured(store, add):
+    def _pictured(**fields):
+        n = add(**fields)
+        store.set_image(n, "file")
+        return n
+
+    return _pictured
+
+
+async def test_post_with_image(publisher, bot, store, pictured, day, told):
+    n = pictured()
+    day()
+    await publisher.tick()
+    assert bot.posts[0].sent_photo == "file" and "Добра новина" in bot.posts[0].text
+    assert store.get(n).channel_message_id == bot.posts[0].message_id and told == [(n, Outcome.PUBLISHED)]
+
+
+async def test_text_post_when_image_is_off_or_caption_is_long(publisher, bot, store, pictured, day, clock):
+    store.set_image_off(pictured(), True)
+    pictured(title="я" * 1100)
+    day()
+    await publisher.tick()
+    clock.at("2027-01-11 13:00")
+    await publisher.tick()
+    assert len(bot.posts) == 2 and not any(hasattr(p, "sent_photo") for p in bot.posts)
+
+
+async def test_rejected_image_gives_one_text_post(publisher, bot, store, pictured, day, told):
+    n = pictured()
+    day()
+    bot.fail_photo = [BadRequest("wrong file identifier")]
+    await publisher.tick()
+    await publisher.tick()
+    assert len(bot.posts) == 1 and not hasattr(bot.posts[0], "sent_photo")
+    assert store.get(n).status == "published" and told == [(n, Outcome.PUBLISHED)]
+
+
+@pytest.mark.parametrize(
+    ("error", "status"), [(TimedOut(), "uncertain"), (Forbidden("kicked"), "queued"), (RetryAfter(30), "queued")]
+)
+async def test_other_photo_errors_do_not_send_text(publisher, bot, store, pictured, day, error, status):
+    n = pictured()
+    day()
+    bot.fail_photo = [error]
+    await publisher.tick()
+    assert bot.posts == [] and store.get(n).status == status
+
+
+async def test_refused_after_rejected_image(publisher, bot, store, pictured, day, told):
+    n = pictured()
+    day()
+    bot.fail_photo, bot.fail = [BadRequest("Chat not found")], [BadRequest("Chat not found")]
+    await publisher.tick()
+    assert store.get(n).status == "queued" and told == [(n, Outcome.REFUSED)]

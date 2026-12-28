@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 import feedparser
 import httpx
 
-from ogn.article import ArticleChecker, fetch_limited
+from ogn.article import ArticleChecker, fetch_limited, web_address
 from ogn.config import Config, Source
 from ogn.content_filter import ContentFilter
 from ogn.post import excerpt
@@ -42,6 +42,7 @@ class Entry:
     summary: str
     categories: tuple[str, ...]
     published_at: datetime | None
+    image: str | None = None
 
 
 @dataclass
@@ -59,6 +60,16 @@ def clean(value: str) -> str:
     return _WORDPRESS_LOCAL.sub("", value)
 
 
+def feed_image(entry: feedparser.FeedParserDict, base: str) -> str | None:
+    """Головна картинка запису: enclosure, інакше media:content."""
+    media = [(m.get("url"), m.get("type") or m.get("medium") or "image") for m in entry.get("media_content", [])]
+    files = [(f.get("href"), f.get("type") or "") for f in entry.get("enclosures", [])]
+    for address, kind in files + media:
+        if kind.lower().startswith("image") and (url := web_address(address, base)):
+            return url
+    return None
+
+
 def parse_feed(body: bytes, now: datetime) -> list[Entry]:
     feed = feedparser.parse(body)
     if not feed.entries:
@@ -73,7 +84,7 @@ def parse_feed(body: bytes, now: datetime) -> list[Entry]:
         if when and when > now + timedelta(minutes=10):
             when = None
         categories = tuple(clean(t.term) for t in e.get("tags", []) if t.get("term"))
-        entries.append(Entry(link, title, clean(e.get("summary", "")), categories, when))
+        entries.append(Entry(link, title, clean(e.get("summary", "")), categories, when, feed_image(e, link)))
     return entries
 
 
@@ -147,7 +158,8 @@ class Collector:
             return NewItem(**base, status="filtered", filter_reason=reason)
         check = await self._checker.check(entry.link)
         return NewItem(
-            **base, article_check=check.status, article_terms=check.terms, rubric=self._rubric(source, entry)
+            **base, article_check=check.status, article_terms=check.terms, rubric=self._rubric(source, entry),
+            image_url=(entry.image or check.image) if source.images else None,
         )
 
     def _rubric(self, source: Source, entry: Entry) -> str:

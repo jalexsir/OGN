@@ -3,7 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from ogn.store import NewItem, Store, link_key
+from ogn.store import SCHEMA, NewItem, Store, link_key
 
 DAY = date(2027, 1, 11)
 
@@ -127,3 +127,31 @@ def test_source_state(store):
     store.source_succeeded("s", t)
     state = store.source("s")
     assert state.first_run_done and state.failing_since is None and not state.alerted
+
+
+def test_old_database_gets_image_fields(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript(SCHEMA)
+    old.execute(
+        """INSERT INTO news (link, link_key, source_id, source_name, title, collected_at, status, article_check, rubric)
+           VALUES ('https://e.com/1', 'e.com/1', 's', 'S', 'Т', '2027-01-01T00:00:00+00:00', 'sent', 'clean', 'people')"""
+    )
+    old.commit()
+    old.close()
+    for _ in range(2):
+        store = Store(path)
+        news = store.get(1)
+        store.close()
+        assert (news.title, news.image_url, news.image_file_id, news.image_off) == ("Т", None, None, False)
+
+
+def test_image_can_be_switched_only_before_publication(store, add):
+    n = add("sent", image_url="https://e.com/1.jpg")
+    assert not store.set_image_off(n, True)  # редактор її ще не бачив
+    store.set_image(n, "file")
+    assert store.set_image_off(n, True) and store.get(n).image_off
+    store.approve(n)
+    assert store.set_image_off(n, False) and not store.get(n).image_off
+    store.remove_from_queue(n)
+    assert not store.set_image_off(n, True)

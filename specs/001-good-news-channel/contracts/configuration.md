@@ -36,6 +36,7 @@ url = "https://shotam.info/feed/"
 enabled = true
 max_per_run = 3
 default_rubric = "people"
+images = true            # необов'язкове, типово true
 
 [[rubrics]]
 key = "science"
@@ -63,6 +64,7 @@ patterns = ["росі*", "рф", "москв*", "кремл*"]
 - `plan_at` раніше за першу годину виходу; `max_posts` від кількості `slots` до 8; розподіл `max_posts` новин до `extended_until` має витримувати `min_gap_minutes`.
 - Рубрика новини: перша, у якої збіглася категорія; інакше `default_rubric` джерела, обов'язкова й наявна серед рубрик.
 - `interval_minutes`: 5–60; `max_candidates`: 1–10; `max_per_run`: від 1.
+- `images` джерела: `true` або `false`, типово `true`. `false` діє й на новини, що вже в черзі: вони виходять без картинки (FR-030).
 - `id` джерел, ключі рубрик і назви причин унікальні; адреси джерел `http(s)`.
 - Потрібні щонайменше одне активне джерело, одна рубрика й одне правило.
 - `hashtag`: лише літери, цифри та `_`.

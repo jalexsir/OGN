@@ -1,6 +1,6 @@
 import pytest
 
-from ogn.post import DESCRIPTION_LIMIT, NoDescription, PostTooLong, excerpt, render_post
+from ogn.post import DESCRIPTION_LIMIT, NoDescription, PostTooLong, excerpt, post_image, render_post
 
 
 def test_example(store, add, cfg):
@@ -54,3 +54,17 @@ def test_excerpt_limit():
     assert len(excerpt("Речення з кількох слів. " * 40)) <= DESCRIPTION_LIMIT
     long = excerpt("слово " * 200)
     assert long.endswith("слово…") and len(long) <= DESCRIPTION_LIMIT
+
+
+def test_image_conditions(store, add, cfg):
+    n = add(image_url="https://e.com/1.jpg")
+    assert post_image(store.get(n), cfg, "текст") is None  # редактор її не бачив
+    store.set_image(n, "file")
+    news = store.get(n)
+    assert post_image(news, cfg, "<b>" + "я" * 1024 + "</b>") == "file"
+    assert post_image(news, cfg, "я" * 1025) is None
+    store.set_image_off(n, True)
+    assert post_image(store.get(n), cfg, "текст") is None
+    other = add(source_id="вилучене")
+    store.set_image(other, "file")
+    assert post_image(store.get(other), cfg, "текст") is None

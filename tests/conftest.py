@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from telegram.error import BadRequest
 
 from ogn.config import KYIV, parse_config
 from ogn.planner import DayPlanner
@@ -36,6 +37,8 @@ class FakeBot:
         self.edits: list[SimpleNamespace] = []
         self.documents: list[SimpleNamespace] = []
         self.fail: list[Exception] = []
+        self.fail_photo: list[Exception] = []
+        self.refuse_images = False
         self.on_channel_send = None
         self._ids = count(1)
 
@@ -46,6 +49,23 @@ class FakeBot:
             if self.fail:
                 raise self.fail.pop(0)
         message = SimpleNamespace(message_id=next(self._ids), chat_id=chat_id, text=text, **kwargs)
+        self.sent.append(message)
+        return message
+
+    async def send_photo(self, chat_id, photo, caption=None, **kwargs):
+        if chat_id == CHANNEL:
+            if self.on_channel_send:
+                await self.on_channel_send()
+            if self.fail_photo:
+                raise self.fail_photo.pop(0)
+        elif self.refuse_images:
+            raise BadRequest("IMAGE_PROCESS_FAILED")
+        number = next(self._ids)
+        file_id = photo if isinstance(photo, str) else f"file-{number}"
+        sizes = [SimpleNamespace(file_id="small"), SimpleNamespace(file_id=file_id)]
+        message = SimpleNamespace(
+            message_id=number, chat_id=chat_id, text=caption, photo=sizes, sent_photo=photo, reply_markup=None, **kwargs
+        )
         self.sent.append(message)
         return message
 
@@ -144,10 +164,19 @@ def collector(store):
 
 
 @pytest.fixture
-def editor(bot, store, cfg, planner, collector, clock):
+def images():
+    """Файли на сайтах: адреса → вміст; решта адрес недоступна."""
+    return {"https://e.com/1.jpg": b"jpeg"}
+
+
+@pytest.fixture
+def editor(bot, store, cfg, planner, collector, clock, images):
     from ogn.editor import Editor
 
-    return Editor(bot, EDITOR_ID, CHANNEL, store, cfg, planner, collector, clock)
+    async def load(url):
+        return images[url]
+
+    return Editor(bot, EDITOR_ID, CHANNEL, store, cfg, planner, collector, clock, load)
 
 
 @pytest.fixture

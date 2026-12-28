@@ -29,6 +29,7 @@ class Source:
     enabled: bool
     max_per_run: int
     default_rubric: str
+    images: bool = True
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,10 @@ class Config:
     @property
     def active_sources(self) -> tuple[Source, ...]:
         return tuple(s for s in self.sources if s.enabled)
+
+    def images_allowed(self, source_id: str) -> bool:
+        """Чи можна показувати картинки джерела (FR-030); для вилученого джерела — ні."""
+        return any(s.id == source_id and s.images for s in self.sources)
 
     def rubric(self, key: str) -> Rubric:
         return next(r for r in self.rubrics if r.key == key)
@@ -176,6 +181,7 @@ def parse_config(raw: dict) -> Config:
             enabled=_get(s, "enabled", bool, where),
             max_per_run=_range(_get(s, "max_per_run", int, where), 1, None, f"{where}.max_per_run"),
             default_rubric=_get(s, "default_rubric", str, where),
+            images=_get({"images": True} | s, "images", bool, where),
         )
         url = urlsplit(source.url)
         if url.scheme not in ("http", "https") or not url.hostname:

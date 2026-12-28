@@ -1,10 +1,12 @@
 """Стрічка → фільтр → картка → рішення → черга, з перезапуском посередині."""
 
+from functools import partial
+
 import httpx
 
 from chat import Chat, buttons
 from conftest import CHANNEL, EDITOR_ID
-from ogn.article import ArticleChecker
+from ogn.article import ArticleChecker, load_image
 from ogn.collector import Collector
 from ogn.content_filter import ContentFilter
 from ogn.editor import Editor
@@ -36,7 +38,7 @@ async def test_selection(tmp_path, bot, cfg, clock):
         flt = ContentFilter(cfg.rules)
         planner = DayPlanner(store, cfg, clock)
         collector = Collector(client, store, cfg, flt, ArticleChecker(client, flt), clock)
-        return store, Chat(Editor(bot, EDITOR_ID, CHANNEL, store, cfg, planner, collector, clock), clock)
+        return store, Chat(Editor(bot, EDITOR_ID, CHANNEL, store, cfg, planner, collector, clock, partial(load_image, client)), clock)
 
     store, chat = start()
     await chat.write("/collect")

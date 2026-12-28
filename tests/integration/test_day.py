@@ -115,3 +115,17 @@ async def test_eight_news(live, chat, bot, add):
     await chat.press("ok:2027-01-11:8")
     await live("2027-01-11 23:00")
     assert titles(bot) == news(*range(1, 9))
+
+
+async def test_image_from_card_to_channel(live, chat, editor, bot, store, add):
+    shown, removed = (add("pending", image_url="https://e.com/1.jpg") for _ in range(2))
+    await editor.send_cards()
+    await chat.press(f"i:{removed}:0")
+    await chat.press(f"a:{shown}")
+    await chat.press(f"a:{removed}")
+    await live("2027-01-11 08:01")
+    await chat.press("ok:2027-01-11:4")
+    await live("2027-01-11 14:00")
+    first, second = bot.posts
+    assert first.sent_photo == store.get(shown).image_file_id
+    assert not hasattr(second, "sent_photo") and store.get(removed).status == "published"
