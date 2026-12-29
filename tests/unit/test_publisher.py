@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 import httpx
 import pytest
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TimedOut
@@ -190,3 +192,16 @@ async def test_refused_after_rejected_image(publisher, bot, store, pictured, day
     bot.fail_photo, bot.fail = [BadRequest("Chat not found")], [BadRequest("Chat not found")]
     await publisher.tick()
     assert store.get(n).status == "queued" and told == [(n, Outcome.REFUSED)]
+
+
+@pytest.mark.delayed
+async def test_refusal_in_test_mode_gets_new_time(publisher, bot, store, planner, add, clock, told):
+    n = add()
+    planner.fill()
+    clock.at("2027-01-11 07:15")
+    bot.fail = [Forbidden("kicked")]
+    await publisher.tick()
+    assert told == [(n, Outcome.REFUSED)] and store.get(n).planned_at == clock.now + timedelta(minutes=15)
+    clock.at("2027-01-11 07:30")
+    await publisher.tick()
+    assert store.get(n).status == "published" and len(bot.posts) == 1

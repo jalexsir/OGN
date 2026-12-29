@@ -11,7 +11,7 @@ import httpx
 from telegram import Update
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
-from ogn.article import USER_AGENT, ArticleChecker, load_image
+from ogn.article import USER_AGENT, ArticleChecker, find_image, load_image
 from ogn.backup import send_backup
 from ogn.collector import Collector
 from ogn.config import KYIV, Config, ConfigError, Secrets, load_config, parse_secrets, read_env
@@ -52,12 +52,14 @@ def build(cfg: Config, secrets: Secrets) -> Application:
 
     async def started(app: Application) -> None:
         store.recover_publishing()
+        planner.apply_mode()
         # Затримка дає спершу отримати повідомлення, надіслані під час простою, зокрема паузу.
         app.job_queue.run_repeating(every_minute, interval=60, first=20, job_kwargs={"misfire_grace_time": 30})
         app.job_queue.run_repeating(collect, interval=timedelta(minutes=cfg.interval_minutes), first=30, job_kwargs={"misfire_grace_time": 300})
         app.job_queue.run_daily(backup, time=cfg.backup_at.replace(tzinfo=KYIV), job_kwargs={"misfire_grace_time": 3600})
         app.job_queue.run_once(lambda _: editor.report_uncertain(), when=5)
-        log.info("Запущено: джерел %d", len(cfg.active_sources))
+        mode = f"тестовий, вихід через {cfg.test_delay_minutes} хв" if planner.test_mode else "за розкладом"
+        log.info("Запущено: джерел %d, режим %s", len(cfg.active_sources), mode)
 
     async def stopped(_: Application) -> None:
         await client.aclose()
@@ -67,7 +69,10 @@ def build(cfg: Config, secrets: Secrets) -> Application:
         log.error("Помилка обробки", exc_info=context.error)
 
     app = Application.builder().token(secrets.bot_token).post_init(started).post_shutdown(stopped).build()
-    editor = Editor(app.bot, secrets.editor_id, secrets.channel_id, store, cfg, planner, collector, utc_now, partial(load_image, client))
+    editor = Editor(
+        app.bot, secrets.editor_id, secrets.channel_id, store, cfg, planner, collector, utc_now,
+        partial(load_image, client), partial(find_image, client),
+    )
     publisher = Publisher(app.bot, secrets.channel_id, store, planner, cfg, utc_now, editor.notify)
     app.add_handler(MessageHandler(filters.TEXT, editor.on_message))
     app.add_handler(CallbackQueryHandler(editor.on_callback))

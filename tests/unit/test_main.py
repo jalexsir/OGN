@@ -16,3 +16,17 @@ async def test_application_is_wired(cfg, tmp_path):
     assert f"{jobs['backup'].get_next_fire_time(None, after).astimezone(KYIV):%H:%M}" == "03:30"
     assert len(app.handlers[0]) == 2
     await app.post_shutdown(app)
+
+
+async def test_mode_is_applied_at_start(cfg, tmp_path):
+    from dataclasses import replace
+
+    from ogn.store import Store
+
+    path = tmp_path / "ogn.db"
+    app = build(replace(cfg, test_delay_minutes=15), Secrets("123456:" + "a" * 35, 111, "@test_channel", path))
+    await app.post_init(app)
+    await app.post_shutdown(app)
+    store = Store(path)
+    assert not store.switch_mode("test", datetime(2027, 1, 11).date())
+    store.close()

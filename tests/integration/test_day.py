@@ -129,3 +129,99 @@ async def test_image_from_card_to_channel(live, chat, editor, bot, store, add):
     first, second = bot.posts
     assert first.sent_photo == store.get(shown).image_file_id
     assert not hasattr(second, "sent_photo") and store.get(removed).status == "published"
+
+
+@pytest.mark.delayed
+async def test_approved_news_comes_out_in_15_minutes(live, chat, bot, store, add):
+    first, second, removed = add("sent"), add("sent"), add("sent")
+    await chat.press(f"a:{first}")
+    await chat.press(f"a:{removed}")
+    await live("2027-01-11 07:03")
+    await chat.press(f"a:{second}")
+    await chat.press(f"d:{removed}")
+    await live("2027-01-11 07:14")
+    assert bot.posts == []
+    await live("2027-01-11 07:15")
+    assert titles(bot) == news(1)
+    await live("2027-01-11 07:18")
+    assert titles(bot) == news(1, 2)
+    await live("2027-01-11 12:00")
+    assert len(bot.posts) == 2 and not any("План на" in m.text for m in bot.chat)
+    assert (store.get(first).posted_at - store.get(first).approved_at).total_seconds() == 15 * 60
+
+
+@pytest.mark.delayed
+async def test_pause_in_test_mode(live, chat, bot, add):
+    await chat.press(f"a:{add('sent')}")
+    await live("2027-01-11 07:10")
+    await chat.write("Сьогодні пауза")
+    await chat.press(f"a:{add('sent')}")
+    await live("2027-01-11 10:00")
+    assert bot.posts == []
+    await chat.write("Продовжити")
+    await live("2027-01-11 10:14")
+    assert bot.posts == []
+    await live("2027-01-11 10:16")
+    assert titles(bot) == news(1, 2)
+
+
+@pytest.mark.delayed
+async def test_pause_ends_at_midnight_in_test_mode(live, chat, bot, add):
+    add()
+    await chat.write("Сьогодні пауза")
+    await live("2027-01-12 00:10")
+    assert bot.posts == []
+    await live("2027-01-12 00:20")
+    assert titles(bot) == news(1)
+
+
+@pytest.mark.delayed
+async def test_downtime_in_test_mode(live, chat, bot, clock, add):
+    await chat.press(f"a:{add('sent')}")
+    clock.at("2027-01-11 08:00")
+    await live("2027-01-11 08:15")
+    assert bot.posts == [] and "не вийшла вчасно" in "".join(m.text for m in bot.chat)
+    await live("2027-01-11 09:00")
+    assert titles(bot) == news(1)
+
+
+@pytest.mark.delayed
+async def test_long_queue_in_test_mode(live, bot, add):
+    for _ in range(10):
+        add()
+    await live("2027-01-11 08:00")
+    assert titles(bot) == news(*range(1, 11))
+    assert not any("не вийшла вчасно" in m.text for m in bot.chat)
+
+
+@pytest.mark.delayed
+async def test_back_to_schedule(live, chat, bot, store, planner, cfg, clock, editor, add):
+    from dataclasses import replace
+
+    planner.apply_mode()
+    add(), add()
+    await live("2027-01-11 07:16")
+    assert titles(bot) == news(1)
+    scheduled = replace(cfg, test_delay_minutes=None)
+    for part in (planner, editor):
+        part._cfg = scheduled
+    planner.apply_mode()
+    await live("2027-01-11 12:00")
+    assert titles(bot) == news(1) and "План на 11.01" in bot.chat[-1].text
+    await chat.press("ok:2027-01-11:4")
+    await live("2027-01-11 23:00")
+    assert titles(bot) == news(1, 2)
+
+
+@pytest.mark.delayed
+async def test_image_found_later_reaches_channel(live, chat, editor, bot, store, add, pages):
+    n = add("pending", link="https://e.com/old")
+    await editor.send_cards()
+    assert "без картинки: не вдалося завантажити" in bot.chat[-1].text
+    await chat.press(f"a:{n}")
+    planned = store.get(n).planned_at
+    pages["https://e.com/old"] = "https://e.com/1.jpg"
+    await chat.press(f"f:{n}")
+    assert store.get(n).planned_at == planned
+    await live("2027-01-11 07:15")
+    assert [p.sent_photo for p in bot.posts] == [store.get(n).image_file_id]

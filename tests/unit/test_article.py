@@ -3,7 +3,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from ogn.article import MAX_IMAGE_BYTES, ArticleChecker, load_image, main_image
+from ogn.article import MAX_IMAGE_BYTES, ArticleChecker, find_image, load_image, main_image
 from ogn.content_filter import ContentFilter
 
 PAGES = Path(__file__).parent.parent / "data/articles"
@@ -74,3 +74,16 @@ async def test_load_image():
         assert len(await load_image(client, "https://e.com/ok")) == MAX_IMAGE_BYTES
         with pytest.raises(ValueError):
             await load_image(client, "https://e.com/big")
+
+
+async def test_find_image():
+    pages = {
+        "/with": httpx.Response(200, html='<meta property="og:image" content="/a.jpg">'),
+        "/without": httpx.Response(200, html="<html></html>"),
+        "/gone": httpx.Response(404),
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: pages[r.url.path])) as client:
+        assert await find_image(client, "https://e.com/with") == "https://e.com/a.jpg"
+        assert await find_image(client, "https://e.com/without") is None
+        with pytest.raises(httpx.HTTPStatusError):
+            await find_image(client, "https://e.com/gone")

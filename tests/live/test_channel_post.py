@@ -1,15 +1,19 @@
 """Справжні пости в ТЕСТОВИЙ канал: uv run pytest -m live"""
 
+from io import BytesIO
 from pathlib import Path
 
 import httpx
 import pytest
+from PIL import Image
 from telegram import Bot, LinkPreviewOptions
+from telegram.error import BadRequest
 
 from ogn.article import USER_AGENT, ArticleChecker, load_image
 from ogn.collector import parse_feed
 from ogn.config import ConfigError, parse_secrets, read_env
 from ogn.content_filter import ContentFilter
+from ogn.images import to_jpeg
 from ogn.post import render_post
 
 
@@ -58,3 +62,23 @@ async def test_post_with_image(store, add, cfg, clock, source_id):
         shown = await bot.send_photo(secrets.editor_id, await load_image(client, url), read_timeout=20)
         post = await bot.send_photo(secrets.channel_id, shown.photo[-1].file_id, caption=text, parse_mode="HTML")
     assert post.photo and post.caption.endswith("#люди")
+
+
+@pytest.mark.live
+async def test_avif():
+    """AVIF або приймається як фото, або доходить після перетворення (002, research.md R5). Канал не змінюється."""
+    try:
+        secrets = parse_secrets(read_env(Path(".env")))
+    except ConfigError as e:
+        pytest.skip(str(e))
+    out = BytesIO()
+    Image.new("RGB", (1200, 675), "teal").save(out, "AVIF")
+    async with Bot(secrets.bot_token) as bot:
+        try:
+            accepted = bool((await bot.send_photo(secrets.editor_id, out.getvalue(), caption="Перевірка AVIF")).photo)
+        except BadRequest as e:
+            print("Telegram відхилив AVIF:", e.message)
+            accepted = False
+        print("AVIF прийнято як фото:", accepted)
+        shown = await bot.send_photo(secrets.editor_id, await to_jpeg(out.getvalue()), caption="Перевірка JPEG з AVIF")
+    assert shown.photo

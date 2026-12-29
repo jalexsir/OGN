@@ -130,7 +130,10 @@ class Collector:
             return
         first_run = not self._store.source(source.id).first_run_done
         oldest = now - timedelta(hours=self._cfg.first_run_hours)
-        for entry in entries:
+        own = [e for e in entries if source.owns(e.link)]
+        if len(own) < len(entries):
+            log.info("Джерело %s: пропущено посилань на інші сайти: %d", source.id, len(entries) - len(own))
+        for entry in own:
             if self._store.known(entry.link):
                 continue
             skip = first_run and (entry.published_at is None or entry.published_at < oldest)

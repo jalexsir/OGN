@@ -61,7 +61,8 @@ class Publisher:
         async with self._lock:
             now = self._clock()
             late = self._store.clear_overdue(now - GRACE)
-            if late:
+            # У тестовому режимі час отримують і новини, що чекали кінця паузи чи зміни режиму.
+            if late or self._planner.test_mode:
                 self._planner.fill()
             for news in late:
                 await self._tell(news, Outcome.MISSED, "")
@@ -72,7 +73,9 @@ class Publisher:
     async def _publish(self, news: News) -> None:
         # Стан дня перевіряється в тому самому запиті, що займає новину:
         # пауза, надіслана мить тому, уже діє.
-        if not self._store.begin_publishing(news.id, news.planned_at.astimezone(KYIV).date()):
+        test = self._planner.test_mode
+        day = self._planner.today() if test else news.planned_at.astimezone(KYIV).date()
+        if not self._store.begin_publishing(news.id, day, need_plan=not test):
             return
         news = self._store.get(news.id)
         outcome, detail, message_id = await self._send(news)

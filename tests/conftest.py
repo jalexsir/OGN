@@ -1,4 +1,5 @@
 import tomllib
+from dataclasses import replace
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
@@ -39,6 +40,9 @@ class FakeBot:
         self.fail: list[Exception] = []
         self.fail_photo: list[Exception] = []
         self.refuse_images = False
+        self.refused_photos: list = []  # файли або file_id, яких Telegram не приймає
+        self.not_photos: list = []  # файли, які Telegram приймає не як фото
+        self.deleted: list[int] = []
         self.on_channel_send = None
         self._ids = count(1)
 
@@ -58,16 +62,19 @@ class FakeBot:
                 await self.on_channel_send()
             if self.fail_photo:
                 raise self.fail_photo.pop(0)
-        elif self.refuse_images:
+        elif self.refuse_images or photo in self.refused_photos:
             raise BadRequest("IMAGE_PROCESS_FAILED")
         number = next(self._ids)
         file_id = photo if isinstance(photo, str) else f"file-{number}"
-        sizes = [SimpleNamespace(file_id="small"), SimpleNamespace(file_id=file_id)]
+        sizes = [] if photo in self.not_photos else [SimpleNamespace(file_id="small"), SimpleNamespace(file_id=file_id)]
         message = SimpleNamespace(
             message_id=number, chat_id=chat_id, text=caption, photo=sizes, sent_photo=photo, reply_markup=None, **kwargs
         )
         self.sent.append(message)
         return message
+
+    async def delete_message(self, chat_id, message_id):
+        self.deleted.append(message_id)
 
     async def edit_message_text(self, **kwargs):
         self.edits.append(SimpleNamespace(**kwargs))
@@ -90,9 +97,12 @@ def raw_config() -> dict:
 
 
 @pytest.fixture
-def cfg(raw_config):
+def cfg(raw_config, request):
+    """Розклад, хоч би який режим увімкнено у файлі; позначка `delayed` вмикає тестовий режим."""
     raw_config["schedule"]["slots"] = ["09:00", "13:00", "17:00", "21:00"]
-    return parse_config(raw_config)
+    raw_config.pop("test_mode", None)
+    cfg = parse_config(raw_config)
+    return replace(cfg, test_delay_minutes=15) if request.node.get_closest_marker("delayed") else cfg
 
 
 @pytest.fixture
@@ -132,7 +142,7 @@ def add(store, clock):
         if status in ("sent", "queued"):
             assert store.mark_sent(news_id, 1000 + n)
         if status == "queued":
-            assert store.approve(news_id)
+            assert store.approve(news_id, clock())
         return news_id
 
     return _add
@@ -170,13 +180,22 @@ def images():
 
 
 @pytest.fixture
-def editor(bot, store, cfg, planner, collector, clock, images):
+def pages():
+    """Головні картинки сторінок: посилання → адреса; None — картинки немає, решта сторінок недоступна."""
+    return {}
+
+
+@pytest.fixture
+def editor(bot, store, cfg, planner, collector, clock, images, pages):
     from ogn.editor import Editor
 
     async def load(url):
         return images[url]
 
-    return Editor(bot, EDITOR_ID, CHANNEL, store, cfg, planner, collector, clock, load)
+    async def find(link):
+        return pages[link]
+
+    return Editor(bot, EDITOR_ID, CHANNEL, store, cfg, planner, collector, clock, load, find)
 
 
 @pytest.fixture

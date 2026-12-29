@@ -10,7 +10,7 @@ TOKEN = "123456:" + "a" * 35
 def test_channel_file_is_valid(raw_config):
     cfg = parse_config(raw_config)
     assert [f"{t:%H:%M}" for t in cfg.slots] == ["09:00", "13:00", "17:00", "21:00"]
-    assert len(cfg.active_sources) == 8
+    assert len(cfg.active_sources) == 10
     assert {r.key for r in cfg.rubrics} == {"science", "sport", "culture", "people", "nature"}
 
 
@@ -45,6 +45,10 @@ def test_bad_settings_name_the_field(raw_config, section, key, value):
         ("sources", "url", "ftp://example.com"),
         ("sources", "default_rubric", "немає"),
         ("sources", "max_per_run", 0),
+        ("sources", "link_host", "https://itc.ua"),
+        ("sources", "link_host", "itc.ua/ua"),
+        ("sources", "link_host", ""),
+        ("sources", "link_host", 5),
         ("rubrics", "hashtag", "дві частини"),
         ("rubrics", "key", "Ключ"),
         ("rules", "patterns", ["сло*во"]),
@@ -103,4 +107,33 @@ def test_images_are_on_unless_switched_off(raw_config):
     assert not cfg.images_allowed("вилучене")
     first["images"] = "так"
     with pytest.raises(ConfigError, match=r"sources\[0\]\.images"):
+        parse_config(raw_config)
+
+
+@pytest.mark.parametrize(
+    ("section", "delay"),
+    [(None, None), ({"enabled": False, "delay_minutes": 15}, None), ({"enabled": True}, 15),
+     ({"enabled": True, "delay_minutes": 1}, 1), ({"enabled": True, "delay_minutes": 120}, 120)],
+)
+def test_test_mode(raw_config, section, delay):
+    raw_config.pop("test_mode", None)
+    if section is not None:
+        raw_config["test_mode"] = section
+    assert parse_config(raw_config).test_delay_minutes == delay
+
+
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ({}, "enabled"),
+        ({"enabled": "так"}, "enabled"),
+        ({"enabled": True, "delay_minutes": 0}, "delay_minutes"),
+        ({"enabled": True, "delay_minutes": 121}, "delay_minutes"),
+        ({"enabled": False, "delay_minutes": "15"}, "delay_minutes"),
+        ({"enabled": True, "delay_minutes": True}, "delay_minutes"),
+    ],
+)
+def test_bad_test_mode(raw_config, section, field):
+    raw_config["test_mode"] = section
+    with pytest.raises(ConfigError, match=rf"test_mode\.{field}"):
         parse_config(raw_config)

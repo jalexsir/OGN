@@ -22,6 +22,7 @@ from telegram.error import BadRequest, TelegramError
 
 from ogn.collector import Collector
 from ogn.config import KYIV, Config
+from ogn.images import BadImage, to_jpeg
 from ogn.planner import DayPlanner
 from ogn.post import NoDescription, PostTooLong, description, excerpt, fits_caption, render_post
 from ogn.publisher import Outcome
@@ -31,10 +32,12 @@ from ogn.text import normalize
 log = logging.getLogger(__name__)
 
 NOTE_LIMIT = 500
+CARD_IMAGE_TIMEOUT = 60
+RETRY_TIMEOUT = 20  # редактор чекає відповіді, а решта його повідомлень стоїть у черзі
 PROMPT = "Текст для новини №{}"
 _PROMPT_RE = re.compile(r"Текст для новини №(\d+)")
 _CALLBACK = re.compile(
-    r"(?P<act>[axmtdpn]):(?P<id>\d{1,12})"
+    r"(?P<act>[axmtdpnf]):(?P<id>\d{1,12})"
     r"|(?P<rub>r):(?P<rid>\d{1,12}):(?P<key>[a-z0-9_]{1,20})"
     r"|(?P<img>i):(?P<iid>\d{1,12}):(?P<on>[01])"
     r"|(?P<ok>ok):(?P<okday>\d{4}-\d\d-\d\d):(?P<n>\d)"
@@ -48,9 +51,15 @@ _STATUS = {
     "uncertain": "невідомо, чи вийшла: перевірте канал",
     "published": "✅ Вийшла в каналі",
 }
+_IMAGE_ISSUES = {
+    None: "ще не шукали",
+    "missing": "у статті її немає",
+    "download": "не вдалося завантажити",
+    "telegram": "Telegram не прийняв",
+}
 HELP = """Тут ви відбираєте новини для каналу «Тільки хороші новини».
 
-Щоранку приходить план дня: без вашого «Публікуємо» новини з черги не виходять. Напишіть «Сьогодні пауза», і канал мовчатиме до завтра.
+{mode} Напишіть «Сьогодні пауза», і канал мовчатиме до завтра.
 
 /plan — план на сьогодні
 /pause, /resume — пауза і продовження
@@ -59,6 +68,10 @@ HELP = """Тут ви відбираєте новини для каналу «Т
 /queue — черга
 /filtered — що відсіяно й чому
 /status — стан"""
+
+
+HELP_SCHEDULE = "Щоранку приходить план дня: без вашого «Публікуємо» новини з черги не виходять."
+HELP_TEST = "🧪 Тестовий режим: схвалена новина виходить через {} хв, без плану дня."
 
 
 def cut(text: str, limit: int) -> str:
@@ -89,6 +102,7 @@ class Editor:
         collector: Collector,
         clock: Callable[[], datetime],
         load_image: Callable[[str], Awaitable[bytes]],
+        find_image: Callable[[str], Awaitable[str | None]],
     ) -> None:
         self._bot = bot
         self._id = editor_id
@@ -99,7 +113,9 @@ class Editor:
         self._collector = collector
         self._clock = clock
         self._load_image = load_image
+        self._find_image = find_image
         self._cards = asyncio.Lock()
+        self._test_plan_id: int | None = None  # останнє повідомлення /plan у тестовому режимі
         self._commands = {
             "start": self._help,
             "help": self._help,
@@ -188,6 +204,9 @@ class Editor:
             await self._say(PROMPT.format(news.id) + f": 1–2 речення, до {NOTE_LIMIT} символів", ForceReply())
             return "Напишіть текст у відповідь"
 
+        if act == "f":
+            return await self._retry_image(news, message_id)
+
         in_plan = False
         if act == "r":
             changed = self._cfg.has_rubric(key) and store.set_rubric(news.id, key)
@@ -198,7 +217,7 @@ class Editor:
         elif act == "a":
             if news.status == "sent" and not description(news):
                 return "Немає опису: спершу додайте свій текст"
-            changed = store.approve(news.id)
+            changed = store.approve(news.id, self._clock())
             answer = "Додано в чергу"
         elif act == "x":
             changed = store.reject(news.id)
@@ -229,11 +248,19 @@ class Editor:
     def _state(self, news: News) -> str:
         if news.status == "queued":
             f = self._planner.forecast(news.id)
+            if self._planner.test_mode:
+                return self._test_state(f.when)
             if f.when:
                 tail = ", якщо підтвердите план" if f.needs_confirmation else ""
                 return f"🕒 У черзі: сьогодні о {local(f.when)}{tail}"
             return "🕒 У черзі: завтра" if f.days == 1 else f"⚠️ У черзі: вийде через {f.days} дн."
         return _STATUS[news.status]
+
+    def _test_state(self, when: datetime | None) -> str:
+        if when is None:
+            return "⏸ У черзі: вийде після паузи"
+        today = when.astimezone(KYIV).date() == self._planner.today()
+        return "🕒 У черзі: вийде " + ("" if today else f"{local(when, '%d.%m')} ") + f"о {local(when)}"
 
     def card_text(self, news: News) -> str:
         lines = [f"<b>{esc(news.title)}</b>"]
@@ -261,8 +288,12 @@ class Editor:
         return news.image_file_id is not None and self._cfg.images_allowed(news.source_id)
 
     def _image_mark(self, news: News) -> str:
-        if not self._has_image(news) or news.image_off:
-            return "без картинки"
+        if not self._cfg.images_allowed(news.source_id):
+            return "без картинки: вимкнено для джерела"
+        if news.image_file_id is None:
+            return f"без картинки: {_IMAGE_ISSUES[news.image_issue]}"
+        if news.image_off:
+            return "без картинки: ви її прибрали"
         try:
             fits = fits_caption(render_post(news, self._cfg.rubric(news.rubric)))
         except (NoDescription, PostTooLong, StopIteration):
@@ -275,6 +306,8 @@ class Editor:
         if self._has_image(news):
             title, on = ("🖼 Повернути картинку", 1) if news.image_off else ("🖼 Без картинки", 0)
             rows.append([button(title, f"i:{news.id}:{on}")])
+        elif self._cfg.images_allowed(news.source_id):
+            rows.append([button("🔄 Знайти картинку", f"f:{news.id}")])
         if news.status in ("pending", "sent"):
             main = [button("✅ Публікувати", f"a:{news.id}"), button("❌ Відхилити", f"x:{news.id}")]
             return InlineKeyboardMarkup([main, *rows])
@@ -305,26 +338,71 @@ class Editor:
                 sent += 1
         return sent
 
-    async def _send_card(self, news: News, *, quiet: bool = False) -> Message:
-        image_id = await self._show_image(news)
+    async def _send_card(self, news: News, *, quiet: bool = False, timeout: float = CARD_IMAGE_TIMEOUT) -> Message:
+        image_id = await self._show_image(news, timeout)
         news = self._store.get(news.id)
         return await self._say(self.card_text(news), self._card_keyboard(news), quiet=quiet, reply_to=image_id)
 
-    async def _show_image(self, news: News) -> int | None:
-        """Показує картинку й запам'ятовує файл; будь-яка невдача означає картку без неї."""
-        if not self._cfg.images_allowed(news.source_id) or not (news.image_file_id or news.image_url):
+    async def _retry_image(self, news: News, message_id: int | None) -> str:
+        """Нова спроба на прохання редактора; час виходу не змінюється."""
+        if news.status not in ("sent", "queued"):
+            return self._state(news)
+        if not self._cfg.images_allowed(news.source_id):
+            return "Картинки цього джерела вимкнено"
+        if self._has_image(news):
+            return "Картинка вже є"
+        image_id = await self._show_image(news, RETRY_TIMEOUT)
+        news = self._store.get(news.id)
+        if image_id is None:
+            await self._edit(message_id, self.card_text(news), self._card_keyboard(news))
+            return f"Картинки немає: {_IMAGE_ISSUES[news.image_issue]}"
+        message = await self._say(self.card_text(news), self._card_keyboard(news), reply_to=image_id)
+        self._store.set_message(news.id, message.message_id)
+        return "Картинку знайдено"
+
+    async def _show_image(self, news: News, timeout: float) -> int | None:
+        """Показує картинку й запам'ятовує файл; будь-яка невдача означає картку без неї, але з причиною."""
+        if not self._cfg.images_allowed(news.source_id):
             return None
         try:
-            photo = news.image_file_id or await self._load_image(news.image_url)
-            message = await self._bot.send_photo(
-                chat_id=self._id, photo=photo, disable_notification=True, read_timeout=20
-            )
+            async with asyncio.timeout(timeout):
+                if news.image_file_id:
+                    try:
+                        return (await self._send_photo(news.image_file_id)).message_id
+                    except BadRequest as e:  # наприклад, файл належав попередньому боту
+                        log.warning("Файл картинки новини %s не діє: %s", news.id, e.message)
+                        self._store.forget_image(news.id)
+                url = news.image_url or await self._find_image(news.link)
+                if url is None:
+                    self._store.set_image_issue(news.id, "missing")
+                    return None
+                self._store.set_image_url(news.id, url)
+                message = await self._send_file(news, await self._load_image(url))
         except Exception as e:  # сайт, формат чи Telegram: новина важливіша за картинку
-            log.warning("Картинку новини %s не показано: %s", news.id, type(e).__name__)
+            log.warning("Картинку новини %s не показано: %s: %s", news.id, type(e).__name__, e)
+            self._store.set_image_issue(news.id, "telegram" if isinstance(e, (BadRequest, BadImage)) else "download")
             return None
-        if message.photo and not news.image_file_id:
-            self._store.set_image(news.id, message.photo[-1].file_id)
+        self._store.set_image(news.id, message.photo[-1].file_id)
         return message.message_id
+
+    async def _send_photo(self, photo: str | bytes) -> Message:
+        return await self._bot.send_photo(chat_id=self._id, photo=photo, disable_notification=True, read_timeout=20)
+
+    async def _send_file(self, news: News, data: bytes) -> Message:
+        """Надсилає оригінал; якщо Telegram не приймає його як фото — один раз у JPEG."""
+        try:
+            message = await self._send_photo(data)
+            if message.photo:
+                return message
+            await self._bot.delete_message(self._id, message.message_id)
+            reason = "прийнято не як фото"
+        except BadRequest as e:
+            reason = e.message
+        log.info("Картинку новини %s перетворюємо на JPEG: %s", news.id, reason)
+        message = await self._send_photo(await to_jpeg(data))
+        if not message.photo:
+            raise BadImage("JPEG прийнято не як фото")
+        return message
 
     def _is_night(self) -> bool:
         now = self._clock().astimezone(KYIV).time()
@@ -348,6 +426,8 @@ class Editor:
         day = self._planner.today()
         head = f"📋 <b>План на {day:%d.%m}</b>"
         waiting = len(self._store.queue())
+        if self._planner.test_mode and not (plan and plan.status == "paused"):
+            return self._test_view()
         if plan is None:
             return f"{head}\n\nПрийде о {self._cfg.plan_at:%H:%M}. У черзі новин: {waiting}.", None
         if plan.status == "paused":
@@ -372,19 +452,35 @@ class Editor:
         rows.append([button("⏸ Сьогодні пауза", f"ps:{day}")])
         return f"{head}\n\n{body}\n\n{foot}", InlineKeyboardMarkup(rows)
 
+    def _test_view(self) -> tuple[str, InlineKeyboardMarkup]:
+        queue = [n for n in self._store.queue() if n.planned_at]
+        shown = sorted(queue, key=lambda n: n.planned_at)[:20]
+        lines = [f"{local(n.planned_at)} — {esc(n.title, 100)} ({esc(n.source_name, 40)})" for n in shown]
+        if len(queue) > len(shown):
+            lines.append(f"…і ще {len(queue) - len(shown)}")
+        head = f"🧪 Тестовий режим: вихід через {self._cfg.test_delay_minutes} хв після схвалення"
+        rows = [[button(f"Прибрати {local(n.planned_at)}", f"d:{n.id}")] for n in shown]
+        rows.append([button("⏸ Сьогодні пауза", f"ps:{self._planner.today()}")])
+        return f"<b>{head}</b>\n\n" + ("\n".join(lines) or "Черга порожня."), InlineKeyboardMarkup(rows)
+
     async def show_plan(self) -> None:
         text, keyboard = self._plan_view()
         message = await self._say(text, keyboard)
-        if self._planner.plan():
+        if self._planner.test_mode:
+            self._test_plan_id = message.message_id
+        elif self._planner.plan():
             self._store.set_plan_message(self._planner.today(), message.message_id)
 
     async def _refresh_plan(self) -> None:
         plan = self._planner.plan()
-        if plan and plan.message_id:
-            await self._edit(plan.message_id, *self._plan_view())
+        message_id = self._test_plan_id if self._planner.test_mode else plan and plan.message_id
+        if message_id:
+            await self._edit(message_id, *self._plan_view())
 
     async def morning(self) -> None:
         """Надсилає план дня, коли настає час. Невдале надсилання повторюється."""
+        if self._planner.test_mode:
+            return
         self._planner.propose_if_due()
         plan = self._planner.plan()
         if plan and plan.status == "proposed" and plan.message_id is None:
@@ -403,7 +499,9 @@ class Editor:
         await self._refresh_plan()
         if act == "ps":
             return "Канал на паузі до завтра"
-        return "Підтвердьте план ще раз" if changed else "Паузи немає"
+        if not changed:
+            return "Паузи немає"
+        return "Паузу завершено" if self._planner.test_mode else "Підтвердьте план ще раз"
 
     async def _pause(self, day: date) -> None:
         if day != self._planner.today():
@@ -424,7 +522,8 @@ class Editor:
     # --- команди ---
 
     async def _help(self) -> None:
-        await self._say(HELP)
+        delay = self._cfg.test_delay_minutes
+        await self._say(HELP.format(mode=HELP_TEST.format(delay) if self._planner.test_mode else HELP_SCHEDULE))
 
     async def _collect(self) -> None:
         await self._say("Збираю новини…")
@@ -441,7 +540,7 @@ class Editor:
     async def _pending(self) -> None:
         waiting = self._store.with_status("sent", limit=10)
         for news in waiting:
-            message = await self._send_card(news)
+            message = await self._send_card(news, timeout=RETRY_TIMEOUT)
             self._store.set_message(news.id, message.message_id)
         await self._say(f"Без рішення: {self._store.count('sent')}. Ще не показано: {self._store.count('pending')}.")
 
@@ -474,7 +573,14 @@ class Editor:
                 lines.append(f"⚠️ {esc(source.name)} не відповідає з {local(since, '%d.%m %H:%M')}")
         lines.append(f"У черзі: {len(self._store.queue())}. Без рішення: {self._store.count('sent')}")
         plan = self._planner.plan()
-        if plan and plan.status == "confirmed":
+        if self._planner.test_mode:
+            lines.append(f"🧪 Тестовий режим: {self._cfg.test_delay_minutes} хв")
+            times = [n.planned_at for n in self._store.queue() if n.planned_at]
+            if plan and plan.status == "paused":
+                lines.append("Сьогодні: пауза")
+            else:
+                lines.append(f"Наступний вихід: {local(min(times), '%d.%m %H:%M')}" if times else "Виходів не заплановано")
+        elif plan and plan.status == "confirmed":
             items = self._planner.preview()
             lines.append(f"Наступний вихід: {local(items[0][0])}" if items else "Сьогодні виходів більше немає")
         else:
@@ -500,6 +606,8 @@ class Editor:
             text = f"⚠️ Канал не прийняв новину {title}: {esc(detail)}. Вона лишилася в черзі. Перевірте права службового бота."
         else:
             text = f"⏰ Новина {title} не вийшла вчасно й лишилася в черзі."
+        if self._planner.test_mode and outcome in (Outcome.REFUSED, Outcome.MISSED):
+            text += f"\n{self._state(self._store.get(news.id))}"
         await self._say(text, keyboard)
         await self._edit(news.editor_message_id, self.card_text(news), self._card_keyboard(news))
         await self._refresh_plan()

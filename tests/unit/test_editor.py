@@ -15,6 +15,7 @@ async def test_card(editor, bot, store, add, clock):
     assert "⚠️ у статті згадано: полеглих, військових" in card.text
     assert buttons(card) == {
         "✅ Публікувати": f"a:{n}", "❌ Відхилити": f"x:{n}", "Рубрика": f"m:{n}", "✍️ Додати текст": f"t:{n}",
+        "🔄 Знайти картинку": f"f:{n}",
     }
     assert card.link_preview_options.is_disabled and not card.disable_notification
     assert store.get(n).status == "sent"
@@ -171,15 +172,27 @@ async def test_image_comes_before_card(editor, bot, store, add, images):
     assert bot.chat[2].sent_photo == store.get(n).image_file_id
 
 
-@pytest.mark.parametrize("problem", ["none", "download", "telegram", "source"])
-async def test_card_without_image(editor, bot, store, add, images, cfg, problem):
-    n = add("pending", image_url=None if problem == "none" else IMAGE, source_id="вилучене" if problem == "source" else "shotam")
+@pytest.mark.parametrize(
+    ("problem", "reason"),
+    [
+        ("none", "у статті її немає"),
+        ("page", "не вдалося завантажити"),
+        ("download", "не вдалося завантажити"),
+        ("telegram", "Telegram не прийняв"),
+        ("source", "вимкнено для джерела"),
+    ],
+)
+async def test_card_without_image(editor, bot, store, add, images, pages, problem, reason):
+    if problem == "none":
+        pages["https://e.com/a"] = None
+    n = add("pending", link="https://e.com/a", image_url=None if problem in ("none", "page") else IMAGE, source_id="вилучене" if problem == "source" else "shotam")
     if problem == "download":
         images.clear()
     bot.refuse_images = problem == "telegram"
     assert await editor.send_cards() == 1
     (card,) = bot.chat
-    assert "без картинки" in card.text and not any("🖼" in b for b in buttons(card))
+    assert f"без картинки: {reason}" in card.text and not any("🖼" in b for b in buttons(card))
+    assert ("🔄 Знайти картинку" in buttons(card)) == (problem != "source")
     assert store.get(n).image_file_id is None and store.get(n).status == "sent"
 
 
@@ -188,7 +201,7 @@ async def test_switch_image(chat, store, bot, add):
     assert await chat.press(f"i:{n}:0") == "чекає рішення"  # картинки немає
     store.set_image(n, "file")
     assert await chat.press(f"i:{n}:0") == "Вийде без картинки"
-    assert store.get(n).image_off and "без картинки" in bot.edits[-1].text
+    assert store.get(n).image_off and "без картинки: ви її прибрали" in bot.edits[-1].text
     await chat.press(f"a:{n}")
     assert await chat.press(buttons(bot.edits[-1])["🖼 Повернути картинку"]) == "Картинку повернуто"
     assert not store.get(n).image_off and store.get(n).status == "queued"
@@ -226,3 +239,122 @@ async def test_rejected_image_is_reported(editor, bot, store, add):
 
     await editor.notify(store.get(add()), Outcome.PUBLISHED, "без картинки, Telegram її відхилив: x")
     assert "✅" in bot.chat[0].text and "Telegram її відхилив" in bot.chat[0].text
+
+
+@pytest.mark.delayed
+async def test_test_mode_views(chat, editor, planner, bot, add, clock):
+    n = add("sent")
+    assert await chat.press(f"a:{n}") == "Додано в чергу"
+    assert "🕒 У черзі: вийде о 07:15" in bot.edits[-1].text
+    await chat.write("/queue")
+    assert "вийде о 07:15" in bot.chat[-1].text
+    await chat.write("/status")
+    assert "🧪 Тестовий режим: 15 хв" in bot.chat[-1].text and "07:15" in bot.chat[-1].text
+    await chat.write("/start")
+    assert "🧪" in bot.chat[-1].text and "Публікуємо" not in bot.chat[-1].text
+    await chat.write("/plan")
+    plan = bot.chat[-1]
+    assert "🧪 Тестовий режим: вихід через 15 хв після схвалення" in plan.text and "07:15 — Добра новина 1" in plan.text
+    assert set(buttons(plan)) == {"Прибрати 07:15", "⏸ Сьогодні пауза"}
+    assert await chat.press("ok:2027-01-11:4") == "Цей план уже не діє"
+
+    await chat.press("ps:2027-01-11")
+    assert bot.edits[-1].message_id == plan.message_id and "Сьогодні пауза" in bot.edits[-1].text
+    assert "вийде після паузи" in editor.card_text(editor._store.get(n))
+    assert await chat.press("go:2027-01-11") == "Паузу завершено"
+    assert planner.forecast(n).when
+    shown = len(bot.chat)
+    clock.at("2027-01-11 08:00")
+    await editor.morning()
+    assert len(bot.chat) == shown
+
+
+@pytest.mark.delayed
+async def test_release_after_midnight_shows_date(chat, bot, add, clock):
+    clock.at("2027-01-11 23:50")
+    await chat.press(f"a:{add('sent')}")
+    assert "вийде 12.01 о 00:05" in bot.edits[-1].text
+
+
+@pytest.mark.delayed
+async def test_missed_and_refused_name_new_time(editor, planner, bot, store, add):
+    from ogn.publisher import Outcome
+
+    n = add()
+    planner.fill()
+    for outcome in (Outcome.MISSED, Outcome.REFUSED):
+        await editor.notify(store.get(n), outcome, "причина")
+        assert "вийде о 07:15" in bot.chat[-1].text
+
+
+def webp():
+    from io import BytesIO
+
+    from PIL import Image
+
+    out = BytesIO()
+    Image.new("RGB", (60, 40), "red").save(out, "WEBP")
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("refusal", ["error", "document"])
+async def test_refused_format_is_converted(editor, bot, store, add, images, refusal):
+    images[IMAGE] = webp()
+    (bot.refused_photos if refusal == "error" else bot.not_photos).append(images[IMAGE])
+    n = add("pending", image_url=IMAGE)
+    await editor.send_cards()
+    *wrong, photo, card = bot.chat
+    assert photo.sent_photo.startswith(b"\xff\xd8") and card.reply_parameters.message_id == photo.message_id
+    assert bot.deleted == [m.message_id for m in wrong]
+    assert store.get(n).image_file_id == f"file-{photo.message_id}" and "без картинки" not in card.text
+
+
+async def test_old_file_is_loaded_again(editor, chat, bot, store, add):
+    n = add("sent", image_url=IMAGE)
+    store.set_image(n, "old-bot-file")
+    bot.refused_photos = ["old-bot-file"]
+    await chat.write("/pending")
+    assert bot.chat[0].sent_photo == b"jpeg" and store.get(n).image_file_id == f"file-{bot.chat[0].message_id}"
+
+
+async def test_unusable_old_file_is_forgotten(chat, bot, store, add, images):
+    n = add("sent", image_url=IMAGE)
+    store.set_image(n, "old-bot-file")
+    bot.refused_photos = ["old-bot-file"]
+    images.clear()
+    await chat.write("/pending")
+    assert store.get(n).image_file_id is None and "не вдалося завантажити" in bot.chat[0].text
+
+
+async def test_pending_finds_image_of_old_news(chat, bot, store, add, pages):
+    n = add("sent", link="https://e.com/old")
+    pages["https://e.com/old"] = IMAGE
+    await chat.write("/pending")
+    assert bot.chat[0].sent_photo == b"jpeg" and store.get(n).image_file_id and store.get(n).image_url == IMAGE
+
+
+async def test_find_button(chat, bot, store, add, pages):
+    n = add("queued", link="https://e.com/old")
+    assert await chat.press(f"f:{n}") == "Картинки немає: не вдалося завантажити"
+    assert "не вдалося завантажити" in bot.edits[-1].text and bot.chat == []
+    pages["https://e.com/old"] = IMAGE
+    assert await chat.press(f"f:{n}") == "Картинку знайдено"
+    photo, card = bot.chat
+    assert photo.sent_photo == b"jpeg" and store.get(n).editor_message_id == card.message_id
+    assert store.get(n).status == "queued" and store.get(n).image_issue is None
+    assert "🔄 Знайти картинку" not in buttons(card)
+    assert await chat.press(f"f:{n}") == "Картинка вже є"
+    await chat.press(f"d:{n}")
+    assert "Відхилено" in await chat.press(f"f:{n}")
+
+
+async def test_slow_site_does_not_block_editor(editor, chat, store, add, monkeypatch):
+    import asyncio
+
+    async def hang(_):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr("ogn.editor.RETRY_TIMEOUT", 0.01)
+    editor._load_image = hang
+    n = add("sent", image_url=IMAGE)
+    assert await chat.press(f"f:{n}") == "Картинки немає: не вдалося завантажити"

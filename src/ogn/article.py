@@ -73,6 +73,19 @@ async def fetch_limited(client: httpx.AsyncClient, url: str, limit: int) -> tupl
         return bytes(body), response.charset_encoding
 
 
+async def fetch_page(client: httpx.AsyncClient, url: str) -> str:
+    body, charset = await fetch_limited(client, url, MAX_PAGE_BYTES)
+    try:
+        return body.decode(charset or "utf-8", errors="replace")
+    except LookupError:
+        return body.decode("utf-8", errors="replace")
+
+
+async def find_image(client: httpx.AsyncClient, url: str) -> str | None:
+    """Адреса головної картинки статті; None — сторінку прочитано, картинки немає."""
+    return main_image(await fetch_page(client, url), url)
+
+
 async def load_image(client: httpx.AsyncClient, url: str) -> bytes:
     async with asyncio.timeout(IMAGE_TIMEOUT):
         body, _ = await fetch_limited(client, url, MAX_IMAGE_BYTES)
@@ -90,11 +103,7 @@ class ArticleChecker:
         async with self._slots:
             try:
                 async with asyncio.timeout(self._timeout):
-                    body, charset = await fetch_limited(self._client, url, MAX_PAGE_BYTES)
-                    try:
-                        page = body.decode(charset or "utf-8", errors="replace")
-                    except LookupError:
-                        page = body.decode("utf-8", errors="replace")
+                    page = await fetch_page(self._client, url)
                     image = main_image(page, url)
                     text = await asyncio.to_thread(extract_text, page)
             except Exception as e:  # будь-яка вада сторінки — привід перевірити вручну

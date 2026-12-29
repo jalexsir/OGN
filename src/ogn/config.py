@@ -30,6 +30,16 @@ class Source:
     max_per_run: int
     default_rubric: str
     images: bool = True
+    link_host: str | None = None  # лише новини цього сайту та його піддоменів
+
+    def owns(self, link: str) -> bool:
+        if self.link_host is None:
+            return True
+        try:
+            host = urlsplit(link).hostname or ""
+        except ValueError:
+            return False
+        return host == self.link_host or host.endswith("." + self.link_host)
 
 
 @dataclass(frozen=True)
@@ -62,6 +72,8 @@ class Config:
     sources: tuple[Source, ...]
     rubrics: tuple[Rubric, ...]
     rules: tuple[Rule, ...]
+    # Затримка виходу після схвалення в тестовому режимі; None — діє розклад.
+    test_delay_minutes: int | None = None
 
     @property
     def active_sources(self) -> tuple[Source, ...]:
@@ -154,6 +166,12 @@ def parse_config(raw: dict) -> Config:
     if max_posts > len(slots) and (minutes(until) - minutes(slots[0])) // (max_posts - 1) < gap:
         raise ConfigError("schedule.max_posts: стільки новин не вміщується з таким проміжком")
 
+    test_delay = None
+    if "test_mode" in raw:
+        test = {"delay_minutes": 15} | _get(raw, "test_mode", dict, "config")
+        delay = _range(_get(test, "delay_minutes", int, "test_mode"), 1, 120, "test_mode.delay_minutes")
+        test_delay = delay if _get(test, "enabled", bool, "test_mode") else None
+
     rubrics = []
     for i, r in enumerate(_get(raw, "rubrics", list, "config")):
         where = f"rubrics[{i}]"
@@ -182,7 +200,10 @@ def parse_config(raw: dict) -> Config:
             max_per_run=_range(_get(s, "max_per_run", int, where), 1, None, f"{where}.max_per_run"),
             default_rubric=_get(s, "default_rubric", str, where),
             images=_get({"images": True} | s, "images", bool, where),
+            link_host=_get(s, "link_host", str, where) if "link_host" in s else None,
         )
+        if source.link_host and not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", source.link_host):
+            raise ConfigError(f"{where}.link_host: потрібен домен малими літерами, без схеми та шляху")
         url = urlsplit(source.url)
         if url.scheme not in ("http", "https") or not url.hostname:
             raise ConfigError(f"{where}.url: потрібна адреса http(s)")
@@ -227,6 +248,7 @@ def parse_config(raw: dict) -> Config:
         sources=tuple(sources),
         rubrics=tuple(rubrics),
         rules=tuple(rules),
+        test_delay_minutes=test_delay,
     )
 
 

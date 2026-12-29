@@ -96,3 +96,50 @@ def test_old_plan_cannot_be_confirmed(planner, clock):
     old = planner.today()
     clock.at("2027-01-12 08:00")
     assert not planner.confirm(old, 4) and not planner.resume(old)
+
+
+def times(store, *ids):
+    return hours([store.get(n).planned_at for n in ids])
+
+
+@pytest.mark.delayed
+def test_delay_counts_from_approval(planner, store, add, clock):
+    first = add()
+    planner.fill()
+    clock.at("2027-01-11 07:03")
+    second = add()
+    planner.fill()
+    assert times(store, first, second) == ["07:15", "07:18"]
+    assert planner.forecast(second).when == store.get(second).planned_at
+
+
+@pytest.mark.delayed
+def test_queue_is_spread_by_minute(planner, store, add, clock):
+    ids = [add() for _ in range(3)]
+    planner.fill()
+    clock.now += timedelta(seconds=20)
+    ids.append(add())
+    planner.fill()
+    assert times(store, *ids) == ["07:15", "07:16", "07:17", "07:18"]
+
+
+@pytest.mark.delayed
+def test_no_plan_in_test_mode(planner, clock):
+    clock.at("2027-01-11 08:00")
+    assert planner.propose_if_due() is None and planner.plan() is None
+    assert not planner.confirm(planner.today(), 4)
+
+
+@pytest.mark.delayed
+def test_pause_and_resume_in_test_mode(planner, store, add, clock):
+    clock.at("2027-01-11 23:50")
+    n = add()
+    planner.fill()
+    planner.pause(planner.today())
+    planner.fill()
+    assert store.get(n).planned_at is None and planner.forecast(n).when is None
+    clock.at("2027-01-12 00:01")  # нова доба: пауза минула
+    planner.fill()
+    assert times(store, n) == ["00:16"]
+    planner.pause(planner.today())
+    assert planner.resume(planner.today()) and times(store, n) == ["00:16"]

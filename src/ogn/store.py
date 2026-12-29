@@ -51,14 +51,22 @@ CREATE TABLE IF NOT EXISTS source_state (
     failing_since TEXT,
     alerted INTEGER NOT NULL DEFAULT 0 CHECK (alerted IN (0, 1))
 );
+CREATE TABLE IF NOT EXISTS app_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 # Поля, додані після першого випуску: так їх отримують і нова, і наявна база.
 _ADDED_COLUMNS = {
     "image_url": "TEXT CHECK (image_url LIKE 'http://%' OR image_url LIKE 'https://%')",
     "image_file_id": "TEXT",
     "image_off": "INTEGER NOT NULL DEFAULT 0 CHECK (image_off IN (0, 1))",
+    "approved_at": "TEXT",
+    "image_issue": "TEXT CHECK (image_issue IN ('missing','download','telegram'))",
 }
 _TRACKING = {"fbclid", "gclid"}
+_CONFIRMED = "EXISTS (SELECT 1 FROM day_plan WHERE day = ? AND status = 'confirmed')"
+_NOT_PAUSED = "NOT EXISTS (SELECT 1 FROM day_plan WHERE day = ? AND status = 'paused')"
 
 
 @dataclass(frozen=True)
@@ -104,6 +112,8 @@ class News:
     image_url: str | None
     image_file_id: str | None
     image_off: bool
+    approved_at: datetime | None
+    image_issue: str | None
 
 
 @dataclass(frozen=True)
@@ -189,7 +199,7 @@ class Store:
     @staticmethod
     def _news(row: sqlite3.Row) -> News:
         data = dict(row)
-        for key in ("published_at", "collected_at", "planned_at", "posted_at"):
+        for key in ("published_at", "collected_at", "planned_at", "posted_at", "approved_at"):
             data[key] = _dt(data[key])
         for key in ("categories", "article_terms"):
             data[key] = tuple(json.loads(data[key]))
@@ -254,7 +264,17 @@ class Store:
 
     def set_image(self, news_id: int, file_id: str) -> None:
         """Запам'ятовує файл, який побачив редактор."""
-        self._db.execute("UPDATE news SET image_file_id = ? WHERE id = ?", (file_id, news_id))
+        self._db.execute("UPDATE news SET image_file_id = ?, image_issue = NULL WHERE id = ?", (file_id, news_id))
+
+    def set_image_url(self, news_id: int, url: str) -> None:
+        self._db.execute("UPDATE news SET image_url = ? WHERE id = ?", (url, news_id))
+
+    def forget_image(self, news_id: int) -> None:
+        """Файл більше не відкривається: редактор його не бачить, тож у канал він не піде."""
+        self._db.execute("UPDATE news SET image_file_id = NULL WHERE id = ?", (news_id,))
+
+    def set_image_issue(self, news_id: int, issue: str | None) -> None:
+        self._db.execute("UPDATE news SET image_issue = ? WHERE id = ?", (issue, news_id))
 
     def set_image_off(self, news_id: int, off: bool) -> bool:
         cur = self._db.execute(
@@ -264,9 +284,10 @@ class Store:
         )
         return cur.rowcount == 1
 
-    def approve(self, news_id: int) -> bool:
+    def approve(self, news_id: int, now: datetime | None = None) -> bool:
         return self._move(
-            news_id, "sent", "queued", ", queue_pos = (SELECT coalesce(max(queue_pos), 0) + 1 FROM news)"
+            news_id, "sent", "queued",
+            ", approved_at = ?, queue_pos = (SELECT coalesce(max(queue_pos), 0) + 1 FROM news)", (_ts(now),),
         )
 
     def reject(self, news_id: int) -> bool:
@@ -287,12 +308,12 @@ class Store:
         )
         return [self._news(r) for r in rows]
 
-    def begin_publishing(self, news_id: int, day: date) -> bool:
-        """Займає новину, лише якщо день підтверджено саме зараз."""
+    def begin_publishing(self, news_id: int, day: date, *, need_plan: bool = True) -> bool:
+        """Займає новину, лише якщо день підтверджено саме зараз; без плану — якщо немає паузи."""
+        allowed = _CONFIRMED if need_plan else _NOT_PAUSED
         cur = self._db.execute(
-            """UPDATE news SET status = 'publishing' WHERE id = ? AND status = 'queued'
-               AND planned_at IS NOT NULL
-               AND EXISTS (SELECT 1 FROM day_plan WHERE day = ? AND status = 'confirmed')""",
+            f"""UPDATE news SET status = 'publishing' WHERE id = ? AND status = 'queued'
+                AND planned_at IS NOT NULL AND {allowed}""",
             (news_id, day.isoformat()),
         )
         return cur.rowcount == 1
@@ -347,11 +368,10 @@ class Store:
             self._assign(times)
             return True
 
-    def assign(self, day: date, times: dict[int, datetime]) -> None:
-        """Дає час новинам, лише якщо день усе ще підтверджено."""
-        with self._tx():
-            plan = self.plan(day)
-            if plan and plan.status == "confirmed":
+    def assign(self, day: date, times: dict[int, datetime], *, need_plan: bool = True) -> None:
+        """Дає час новинам, лише якщо день усе ще підтверджено; без плану — якщо немає паузи."""
+        with self._tx() as db:
+            if db.execute(f"SELECT {_CONFIRMED if need_plan else _NOT_PAUSED}", (day.isoformat(),)).fetchone()[0]:
                 self._assign(times)
 
     def _assign(self, times: dict[int, datetime]) -> None:
@@ -361,20 +381,51 @@ class Store:
                 (_ts(when), news_id),
             )
 
-    def pause(self, day: date, limit: int) -> bool:
-        """Зупиняє день; діє й до того, як з'явився план."""
+    def pause(self, day: date, limit: int, *, whole_queue: bool = False) -> bool:
+        """Зупиняє день; діє й до того, як з'явився план. `whole_queue` знімає час і з пізніших новин."""
         with self._tx() as db:
             cur = db.execute(
                 """INSERT INTO day_plan (day, status, post_limit) VALUES (?, 'paused', ?)
                    ON CONFLICT (day) DO UPDATE SET status = 'paused' WHERE status <> 'paused'""",
                 (day.isoformat(), limit),
             )
-            start, end = day_bounds(day)
-            db.execute(
-                "UPDATE news SET planned_at = NULL WHERE status = 'queued' AND planned_at >= ? AND planned_at < ?",
-                (_ts(start), _ts(end)),
-            )
+            if whole_queue:
+                self._clear_times()
+            else:
+                start, end = day_bounds(day)
+                db.execute(
+                    "UPDATE news SET planned_at = NULL WHERE status = 'queued' AND planned_at >= ? AND planned_at < ?",
+                    (_ts(start), _ts(end)),
+                )
             return cur.rowcount == 1
+
+    def _clear_times(self) -> None:
+        self._db.execute("UPDATE news SET planned_at = NULL WHERE status = 'queued'")
+
+    def switch_mode(self, mode: str, today: date) -> bool:
+        """Запам'ятовує режим виходу; якщо він змінився, скидає призначений час."""
+        with self._tx() as db:
+            row = db.execute("SELECT value FROM app_state WHERE key = 'release_mode'").fetchone()
+            if mode == (row["value"] if row else "schedule"):
+                return False
+            db.execute(
+                """INSERT INTO app_state (key, value) VALUES ('release_mode', ?)
+                   ON CONFLICT (key) DO UPDATE SET value = excluded.value""",
+                (mode,),
+            )
+            self._clear_times()
+            if mode == "schedule":
+                # Тестові пости не займають годин розкладу, а план знову потребує підтвердження.
+                start, end = day_bounds(today)
+                db.execute(
+                    "UPDATE news SET planned_at = NULL WHERE status = 'published' AND planned_at >= ? AND planned_at < ?",
+                    (_ts(start), _ts(end)),
+                )
+                db.execute(
+                    "UPDATE day_plan SET status = 'proposed', message_id = NULL WHERE day = ? AND status <> 'paused'",
+                    (today.isoformat(),),
+                )
+            return True
 
     def resume(self, day: date) -> bool:
         cur = self._db.execute(
@@ -397,6 +448,10 @@ class Store:
             "SELECT planned_at FROM news WHERE planned_at >= ? AND planned_at < ? ORDER BY planned_at",
             (_ts(start), _ts(end)),
         )
+        return [_dt(r[0]) for r in rows]
+
+    def times_after(self, moment: datetime) -> list[datetime]:
+        rows = self._db.execute("SELECT planned_at FROM news WHERE planned_at > ?", (_ts(moment),))
         return [_dt(r[0]) for r in rows]
 
     # --- джерела ---

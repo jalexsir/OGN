@@ -9,6 +9,12 @@ max_posts = 8
 extended_until = "21:30"
 min_gap_minutes = 90
 
+# Тестовий режим: схвалена новина виходить через delay_minutes, без плану дня й годин виходу.
+# ВИМКНУТИ ПЕРЕД ПУБЛІЧНИМ ЗАПУСКОМ: enabled = false.
+[test_mode]
+enabled = true
+delay_minutes = 15
+
 [collection]
 interval_minutes = 30
 max_candidates = 10
@@ -78,6 +84,23 @@ name = "Universe Magazine"
 url = "https://universemagazine.com/feed/"
 enabled = true
 max_per_run = 2
+default_rubric = "science"
+
+[[sources]]
+id = "itc"
+name = "ITC.ua"
+url = "https://itc.ua/ua/feed/"
+enabled = true
+max_per_run = 1
+default_rubric = "science"
+link_host = "itc.ua"  # у стрічці є новини speka.ua і highload.tech
+
+[[sources]]
+id = "devua"
+name = "dev.ua"
+url = "https://dev.ua/rss"
+enabled = true
+max_per_run = 1
 default_rubric = "science"
 
 # --- Рубрики: перша, у якої збіглася категорія новини ---

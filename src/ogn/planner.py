@@ -1,4 +1,4 @@
-"""План дня: години виходу, підтвердження, пауза (data-model.md, day_plan)."""
+"""План дня: години виходу, підтвердження, пауза (data-model.md, day_plan). Тестовий режим: вихід після затримки."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -8,6 +8,7 @@ from ogn.config import KYIV, Config, minutes
 from ogn.store import DayPlan, News, Store
 
 GRACE = timedelta(minutes=5)
+TEST_GAP = timedelta(minutes=1)  # за одну щохвилинну перевірку виходить одна новина
 
 
 def day_grid(cfg: Config, limit: int) -> list[time]:
@@ -44,6 +45,14 @@ class DayPlanner:
         self._clock = clock
 
     @property
+    def test_mode(self) -> bool:
+        return self._cfg.test_delay_minutes is not None
+
+    def apply_mode(self) -> bool:
+        """Викликається під час запуску: після зміни режиму старий час виходу не діє."""
+        return self._store.switch_mode("test" if self.test_mode else "schedule", self.today())
+
+    @property
     def base_limit(self) -> int:
         return len(self._cfg.slots)
 
@@ -72,35 +81,58 @@ class DayPlanner:
 
     def propose_if_due(self) -> DayPlan | None:
         """Новий план, якщо вже час, а плану на сьогодні ще немає."""
+        if self.test_mode:
+            return None
         now = self._clock().astimezone(KYIV)
         if now.time() < self._cfg.plan_at or self.plan() or not self._free(now.date(), self.base_limit):
             return None
         return self.plan() if self._store.propose(now.date(), self.base_limit) else None
 
     def confirm(self, day: date, limit: int) -> bool:
-        if day != self.today() or not self.base_limit <= limit <= self._cfg.max_posts:
+        if self.test_mode or day != self.today() or not self.base_limit <= limit <= self._cfg.max_posts:
             return False
         times = dict(zip((n.id for n in self._store.queue()), self._free(day, limit)))
         return self._store.confirm(day, limit, times)
 
     def pause(self, day: date) -> bool:
-        return self._store.pause(day, self.base_limit)
+        return self._store.pause(day, self.base_limit, whole_queue=self.test_mode)
 
     def resume(self, day: date) -> bool:
-        return day == self.today() and self._store.resume(day)
+        if day != self.today() or not self._store.resume(day):
+            return False
+        if self.test_mode:
+            self.fill()
+        return True
 
     def fill(self) -> None:
         """Віддає вільний час підтвердженого дня новинам, що чекають."""
+        if self.test_mode:
+            self._fill_after_delay()
+            return
         plan = self.plan()
         if plan and plan.status == "confirmed":
             waiting = [n.id for n in self._store.queue() if not n.planned_at]
             self._store.assign(plan.day, dict(zip(waiting, self._free(plan.day, plan.post_limit))))
 
+    def _fill_after_delay(self) -> None:
+        waiting = [n.id for n in self._store.queue() if not n.planned_at]
+        if not waiting:
+            return
+        when = self._clock() + timedelta(minutes=self._cfg.test_delay_minutes)
+        taken = self._store.times_after(when - TEST_GAP)
+        times = {}
+        for news_id in waiting:
+            while any(abs(when - other) < TEST_GAP for other in taken):
+                when += TEST_GAP
+            times[news_id] = when
+            taken.append(when)
+        self._store.assign(self.today(), times, need_plan=False)
+
     def forecast(self, news_id: int) -> Forecast:
-        """Коли орієнтовно вийде новина з черги."""
+        """Коли орієнтовно вийде новина з черги; у тестовому режимі без часу — після паузи."""
         news = self._store.get(news_id)
-        if news and news.planned_at:
-            return Forecast(news.planned_at, 0, False)
+        if self.test_mode or (news and news.planned_at):
+            return Forecast(news.planned_at if news else None, 0, False)
         waiting = [n.id for n in self._store.queue() if not n.planned_at]
         index = waiting.index(news_id)
         plan = self.plan()

@@ -150,3 +150,27 @@ async def test_image_from_feed_or_page(make, store, site, allowed):
     found = [n.image_url for n in store.with_status("pending")]
     names = ["1.jpg", "2.jpg", "page.jpg"]
     assert found == ([f"https://a.example/{n}" for n in names] if allowed else [None] * 3)
+
+
+@pytest.mark.parametrize(
+    ("link", "own"),
+    [
+        ("https://itc.ua/ua/1", True),
+        ("https://WWW.itc.ua/1", True),
+        ("https://games.itc.ua/1", True),
+        ("https://speka.ua/1", False),
+        ("https://notitc.ua/1", False),
+        ("https://itc.ua.example/1", False),
+        ("https://[bad", False),
+    ],
+)
+def test_own_links(link, own):
+    assert replace(A, link_host="itc.ua").owns(link) is own
+    assert A.owns(link)
+
+
+async def test_foreign_links_are_not_stored(make, store, site):
+    site.feeds["a.example"] = site.feeds["a.example"].replace(b"a.example/1<", b"other.example/1<")
+    await make(replace(A, link_host="a.example")).collect()
+    assert not store.known("https://other.example/1") and store.known("https://a.example/2")
+    assert store.source("a").first_run_done
