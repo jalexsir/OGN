@@ -244,3 +244,31 @@ def test_shown_image_clears_issue(store, add):
     assert (news.image_url, news.image_file_id, news.image_issue) == ("https://e.com/1.jpg", "file", None)
     with pytest.raises(sqlite3.IntegrityError):
         store.set_image_url(n, "file:///x")
+
+
+def test_old_database_gets_source_choice(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute(
+        """CREATE TABLE source_state (source_id TEXT PRIMARY KEY, first_run_done INTEGER NOT NULL DEFAULT 0,
+           last_success_at TEXT, failing_since TEXT, alerted INTEGER NOT NULL DEFAULT 0)"""
+    )
+    old.execute("INSERT INTO source_state (source_id, first_run_done) VALUES ('s', 1)")
+    old.commit()
+    old.close()
+    for _ in range(2):
+        store = Store(path)
+        state = store.source("s")
+        store.close()
+        assert state.first_run_done and state.enabled is None
+    store = Store(path)
+    assert store.switch_source("s", False, default=True)
+    store.close()
+    store = Store(path)
+    assert store.source("s").enabled is False and store.source("s").first_run_done
+    store.close()
+
+
+def test_source_choice_is_limited(store):
+    with pytest.raises(sqlite3.IntegrityError):
+        store._db.execute("INSERT INTO source_state (source_id, enabled) VALUES ('s', 2)")

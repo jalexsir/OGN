@@ -58,11 +58,16 @@ CREATE TABLE IF NOT EXISTS app_state (
 """
 # Поля, додані після першого випуску: так їх отримують і нова, і наявна база.
 _ADDED_COLUMNS = {
-    "image_url": "TEXT CHECK (image_url LIKE 'http://%' OR image_url LIKE 'https://%')",
-    "image_file_id": "TEXT",
-    "image_off": "INTEGER NOT NULL DEFAULT 0 CHECK (image_off IN (0, 1))",
-    "approved_at": "TEXT",
-    "image_issue": "TEXT CHECK (image_issue IN ('missing','download','telegram'))",
+    "news": {
+        "image_url": "TEXT CHECK (image_url LIKE 'http://%' OR image_url LIKE 'https://%')",
+        "image_file_id": "TEXT",
+        "image_off": "INTEGER NOT NULL DEFAULT 0 CHECK (image_off IN (0, 1))",
+        "approved_at": "TEXT",
+        "image_issue": "TEXT CHECK (image_issue IN ('missing','download','telegram'))",
+    },
+    "source_state": {
+        "enabled": "INTEGER CHECK (enabled IN (0, 1))",
+    },
 }
 _TRACKING = {"fbclid", "gclid"}
 _CONFIRMED = "EXISTS (SELECT 1 FROM day_plan WHERE day = ? AND status = 'confirmed')"
@@ -131,6 +136,7 @@ class SourceState:
     last_success_at: datetime | None = None
     failing_since: datetime | None = None
     alerted: bool = False
+    enabled: bool | None = None  # вибір редактора; None — діють налаштування
 
 
 def link_key(link: str) -> str:
@@ -169,10 +175,11 @@ class Store:
         self._db.execute("PRAGMA journal_mode = WAL")
         self._db.execute("PRAGMA synchronous = FULL")
         self._db.executescript(SCHEMA)
-        present = {row["name"] for row in self._db.execute("PRAGMA table_info(news)")}
-        for name, kind in _ADDED_COLUMNS.items():
-            if name not in present:
-                self._db.execute(f"ALTER TABLE news ADD COLUMN {name} {kind}")
+        for table, columns in _ADDED_COLUMNS.items():
+            present = {row["name"] for row in self._db.execute(f"PRAGMA table_info({table})")}
+            for name, kind in columns.items():
+                if name not in present:
+                    self._db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
     def close(self) -> None:
         self._db.close()
@@ -462,8 +469,27 @@ class Store:
             return SourceState(source_id)
         return SourceState(
             source_id, bool(row["first_run_done"]), _dt(row["last_success_at"]), _dt(row["failing_since"]),
-            bool(row["alerted"]),
+            bool(row["alerted"]), None if row["enabled"] is None else bool(row["enabled"]),
         )
+
+    def switch_source(self, source_id: str, on: bool, *, default: bool) -> bool:
+        """Записує вибір редактора; False, якщо джерело вже в цьому стані. `default` — стан із налаштувань."""
+        with self._tx() as db:
+            choice = self.source(source_id).enabled
+            if on == (default if choice is None else choice):
+                return False
+            db.execute(
+                """INSERT INTO source_state (source_id, enabled) VALUES (?, ?)
+                   ON CONFLICT (source_id) DO UPDATE SET enabled = excluded.enabled""",
+                (source_id, int(on)),
+            )
+            if on:
+                # Джерело повертається як нове: лише свіжі новини, відлік збою заново.
+                db.execute(
+                    "UPDATE source_state SET first_run_done = 0, failing_since = NULL, alerted = 0 WHERE source_id = ?",
+                    (source_id,),
+                )
+            return True
 
     def source_succeeded(self, source_id: str, now: datetime) -> None:
         self._db.execute(

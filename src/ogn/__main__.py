@@ -20,6 +20,7 @@ from ogn.editor import Editor
 from ogn.logging_setup import setup_logging
 from ogn.planner import DayPlanner
 from ogn.publisher import Publisher
+from ogn.sources import Sources
 from ogn.store import Store
 
 log = logging.getLogger("ogn")
@@ -31,10 +32,11 @@ def utc_now() -> datetime:
 
 def build(cfg: Config, secrets: Secrets) -> Application:
     store = Store(secrets.db_path)
+    sources = Sources(cfg, store)
     client = httpx.AsyncClient(timeout=20, follow_redirects=True, headers={"User-Agent": USER_AGENT})
     content_filter = ContentFilter(cfg.rules)
     planner = DayPlanner(store, cfg, utc_now)
-    collector = Collector(client, store, cfg, content_filter, ArticleChecker(client, content_filter), utc_now)
+    collector = Collector(client, store, cfg, sources, content_filter, ArticleChecker(client, content_filter), utc_now)
 
     async def collect(_: ContextTypes.DEFAULT_TYPE) -> None:
         if await collector.collect() is not None:
@@ -59,7 +61,7 @@ def build(cfg: Config, secrets: Secrets) -> Application:
         app.job_queue.run_daily(backup, time=cfg.backup_at.replace(tzinfo=KYIV), job_kwargs={"misfire_grace_time": 3600})
         app.job_queue.run_once(lambda _: editor.report_uncertain(), when=5)
         mode = f"тестовий, вихід через {cfg.test_delay_minutes} хв" if planner.test_mode else "за розкладом"
-        log.info("Запущено: джерел %d, режим %s", len(cfg.active_sources), mode)
+        log.info("Запущено: джерел %d, режим %s", len(sources.active), mode)
 
     async def stopped(_: Application) -> None:
         await client.aclose()
@@ -70,7 +72,7 @@ def build(cfg: Config, secrets: Secrets) -> Application:
 
     app = Application.builder().token(secrets.bot_token).post_init(started).post_shutdown(stopped).build()
     editor = Editor(
-        app.bot, secrets.editor_id, secrets.channel_id, store, cfg, planner, collector, utc_now,
+        app.bot, secrets.editor_id, secrets.channel_id, store, cfg, sources, planner, collector, utc_now,
         partial(load_image, client), partial(find_image, client),
     )
     publisher = Publisher(app.bot, secrets.channel_id, store, planner, cfg, utc_now, editor.notify)

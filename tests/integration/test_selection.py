@@ -11,6 +11,7 @@ from ogn.collector import Collector
 from ogn.content_filter import ContentFilter
 from ogn.editor import Editor
 from ogn.planner import DayPlanner
+from ogn.sources import Sources
 from ogn.store import Store
 
 ITEM = "<item><title>{}</title><link>https://shotam.info/{}</link><description>Приємна новина.</description><pubDate>Mon, 11 Jan 2027 06:00:00 +0200</pubDate></item>"
@@ -37,9 +38,10 @@ async def test_selection(tmp_path, bot, cfg, clock):
         client = httpx.AsyncClient(transport=httpx.MockTransport(site))
         flt = ContentFilter(cfg.rules)
         planner = DayPlanner(store, cfg, clock)
-        collector = Collector(client, store, cfg, flt, ArticleChecker(client, flt), clock)
+        sources = Sources(cfg, store)
+        collector = Collector(client, store, cfg, sources, flt, ArticleChecker(client, flt), clock)
         editor = Editor(
-            bot, EDITOR_ID, CHANNEL, store, cfg, planner, collector, clock,
+            bot, EDITOR_ID, CHANNEL, store, cfg, sources, planner, collector, clock,
             partial(load_image, client), partial(find_image, client),
         )
         return store, Chat(editor, clock)

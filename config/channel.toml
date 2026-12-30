@@ -21,6 +21,7 @@ max_candidates = 10
 first_run_hours = 48
 
 # --- Джерела ---
+# enabled — початковий стан; після вибору в /sources діє вибір редактора.
 
 [[sources]]
 id = "shotam"

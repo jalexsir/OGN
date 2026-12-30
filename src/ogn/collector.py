@@ -16,6 +16,7 @@ from ogn.article import ArticleChecker, fetch_limited, web_address
 from ogn.config import Config, Source
 from ogn.content_filter import ContentFilter
 from ogn.post import excerpt
+from ogn.sources import Sources
 from ogn.store import NewItem, News, Store
 from ogn.text import normalize
 
@@ -94,6 +95,7 @@ class Collector:
         client: httpx.AsyncClient,
         store: Store,
         cfg: Config,
+        sources: Sources,
         content_filter: ContentFilter,
         checker: ArticleChecker,
         clock: Callable[[], datetime],
@@ -101,6 +103,7 @@ class Collector:
         self._client = client
         self._store = store
         self._cfg = cfg
+        self._sources = sources
         self._filter = content_filter
         self._checker = checker
         self._clock = clock
@@ -113,7 +116,7 @@ class Collector:
             return None
         async with self._lock:
             summary = Summary()
-            await asyncio.gather(*(self._collect_source(s, summary) for s in self._cfg.active_sources))
+            await asyncio.gather(*(self._collect_source(s, summary) for s in self._sources.active))
             self.last_run = self._clock()
             return summary
 
@@ -169,11 +172,16 @@ class Collector:
         names = {normalize(c) for c in entry.categories}
         return next((r.key for r in self._cfg.rubrics if names & set(r.categories)), source.default_rubric)
 
+    def pending(self) -> list[News]:
+        """Ще не показані новини; вимкнені джерела чекають увімкнення."""
+        muted = {s.id for s in self._sources.all if self._sources.muted(s.id)}
+        return [n for n in self._store.with_status("pending") if n.source_id not in muted]
+
     def candidates(self) -> list[News]:
         """Нові новини по колу між джерелами, найсвіжіші першими (FR-009)."""
         order = {s.id: s.max_per_run for s in self._cfg.sources}
         groups: dict[str, list[News]] = {}
-        pending = self._store.with_status("pending")
+        pending = self.pending()
         pending.sort(key=lambda n: n.published_at or n.collected_at, reverse=True)
         for news in pending:
             group = groups.setdefault(news.source_id, [])
@@ -189,7 +197,7 @@ class Collector:
     def broken_sources(self) -> list[tuple[Source, datetime]]:
         """Джерела, про тривалий збій яких ще не повідомлено."""
         now = self._clock()
-        states = [(s, self._store.source(s.id)) for s in self._cfg.active_sources]
+        states = [(s, self._store.source(s.id)) for s in self._sources.active]
         return [
             (s, st.failing_since)
             for s, st in states

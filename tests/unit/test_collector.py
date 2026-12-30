@@ -9,6 +9,7 @@ from ogn.article import ArticleChecker
 from ogn.collector import Collector, clean, parse_feed
 from ogn.config import Source
 from ogn.content_filter import ContentFilter
+from ogn.sources import Sources
 
 FEEDS = Path(__file__).parent.parent / "data/feeds"
 A = Source("a", "Перше", "https://a.example/feed", True, 3, "people")
@@ -18,8 +19,10 @@ B = Source("b", "Друге", "https://b.example/feed", True, 3, "people")
 class Site:
     def __init__(self):
         self.feeds = {"a.example": (FEEDS / "rfc822.xml").read_bytes(), "b.example": (FEEDS / "iso8601.xml").read_bytes()}
+        self.asked = []
 
     def __call__(self, request):
+        self.asked.append(request.url.host)
         if request.url.path == "/feed":
             body = self.feeds[request.url.host]
             return httpx.Response(200, content=body) if body else httpx.Response(503)
@@ -38,7 +41,7 @@ def make(store, cfg, clock, site):
         c = replace(cfg, sources=sources or (A, B), **changes)
         client = httpx.AsyncClient(transport=httpx.MockTransport(site))
         flt = ContentFilter(c.rules)
-        return Collector(client, store, c, flt, ArticleChecker(client, flt), clock)
+        return Collector(client, store, c, Sources(c, store), flt, ArticleChecker(client, flt), clock)
 
     return _make
 
@@ -174,3 +177,55 @@ async def test_foreign_links_are_not_stored(make, store, site):
     await make(replace(A, link_host="a.example")).collect()
     assert not store.known("https://other.example/1") and store.known("https://a.example/2")
     assert store.source("a").first_run_done
+
+
+async def test_switched_off_source_is_not_asked(make, store, site):
+    c = make()
+    store.switch_source("a", False, default=True)
+    await c.collect()
+    assert "a.example" not in site.asked and "b.example" in site.asked
+    assert {n.source_id for n in store.with_status("pending")} <= {"b"}
+
+
+async def test_news_of_switched_off_source_wait(make, store, add):
+    first, second = add("pending", source_id="a"), add("pending", source_id="b")
+    removed = add("pending", source_id="вилучене")
+    c = make(max_candidates=2)
+    store.switch_source("a", False, default=True)
+    assert {n.id for n in c.candidates()} == {second, removed} == {n.id for n in c.pending()}
+    store.switch_source("a", True, default=True)
+    assert first in {n.id for n in c.pending()}
+
+
+DATED = """<rss version="2.0"><channel>{}</channel></rss>"""
+
+
+def dated(clock, *hours):
+    """Стрічка: новини такого віку в годинах; None — без дати."""
+    items = ""
+    for h in hours:
+        date = f"<pubDate>{clock() - timedelta(hours=h):%a, %d %b %Y %H:%M:%S} +0000</pubDate>" if h is not None else ""
+        items += (
+            f"<item><title>Добра новина міста</title><link>https://a.example/n{h}</link>"
+            f"<description>Приємний опис новини.</description>{date}</item>"
+        )
+    return DATED.format(items).encode()
+
+
+async def test_return_takes_only_two_days(make, store, site, clock):
+    c = make(A)
+    site.feeds["a.example"] = dated(clock, 1)
+    await c.collect()
+    assert store.count("pending") == 1
+    store.switch_source("a", False, default=True)
+    clock.now += timedelta(days=30)
+    store.switch_source("a", True, default=True)
+
+    feed = dated(clock, 47, 49, None)
+    site.feeds["a.example"] = None
+    await c.collect()  # невдалий перший збір не скасовує правила
+    site.feeds["a.example"] = feed
+    for _ in range(2):
+        await c.collect()
+        assert [n.link for n in store.with_status("pending")] == ["https://a.example/n1", "https://a.example/n47"]
+    assert store.count("skipped") == 2

@@ -10,7 +10,7 @@ TOKEN = "123456:" + "a" * 35
 def test_channel_file_is_valid(raw_config):
     cfg = parse_config(raw_config)
     assert [f"{t:%H:%M}" for t in cfg.slots] == ["09:00", "13:00", "17:00", "21:00"]
-    assert len(cfg.active_sources) == 10
+    assert len(cfg.sources) == 10 and all(s.enabled for s in cfg.sources)
     assert {r.key for r in cfg.rubrics} == {"science", "sport", "culture", "people", "nature"}
 
 
@@ -42,6 +42,11 @@ def test_bad_settings_name_the_field(raw_config, section, key, value):
 @pytest.mark.parametrize(
     ("table", "key", "value"),
     [
+        ("sources", "id", ""),
+        ("sources", "id", "a" * 41),
+        ("sources", "id", "ITC"),
+        ("sources", "id", "шотам"),
+        ("sources", "id", "a:1"),
         ("sources", "url", "ftp://example.com"),
         ("sources", "default_rubric", "немає"),
         ("sources", "max_per_run", 0),
@@ -137,3 +142,8 @@ def test_bad_test_mode(raw_config, section, field):
     raw_config["test_mode"] = section
     with pytest.raises(ConfigError, match=rf"test_mode\.{field}"):
         parse_config(raw_config)
+
+
+def test_longest_source_id(raw_config):
+    raw_config["sources"][0]["id"] = "a" * 40
+    assert parse_config(raw_config).sources[0].id == "a" * 40

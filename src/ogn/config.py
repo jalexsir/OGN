@@ -26,7 +26,7 @@ class Source:
     id: str
     name: str
     url: str
-    enabled: bool
+    enabled: bool  # початковий стан; чинний визначає Sources
     max_per_run: int
     default_rubric: str
     images: bool = True
@@ -74,10 +74,6 @@ class Config:
     rules: tuple[Rule, ...]
     # Затримка виходу після схвалення в тестовому режимі; None — діє розклад.
     test_delay_minutes: int | None = None
-
-    @property
-    def active_sources(self) -> tuple[Source, ...]:
-        return tuple(s for s in self.sources if s.enabled)
 
     def images_allowed(self, source_id: str) -> bool:
         """Чи можна показувати картинки джерела (FR-030); для вилученого джерела — ні."""
@@ -202,6 +198,8 @@ def parse_config(raw: dict) -> Config:
             images=_get({"images": True} | s, "images", bool, where),
             link_host=_get(s, "link_host", str, where) if "link_host" in s else None,
         )
+        if not re.fullmatch(r"[a-z0-9_]{1,40}", source.id):
+            raise ConfigError(f"{where}.id: до 40 символів, лише малі латинські літери, цифри та _")
         if source.link_host and not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", source.link_host):
             raise ConfigError(f"{where}.link_host: потрібен домен малими літерами, без схеми та шляху")
         url = urlsplit(source.url)

@@ -26,6 +26,7 @@ from ogn.images import BadImage, to_jpeg
 from ogn.planner import DayPlanner
 from ogn.post import NoDescription, PostTooLong, description, excerpt, fits_caption, render_post
 from ogn.publisher import Outcome
+from ogn.sources import Sources
 from ogn.store import News, Store
 from ogn.text import normalize
 
@@ -40,6 +41,7 @@ _CALLBACK = re.compile(
     r"(?P<act>[axmtdpnf]):(?P<id>\d{1,12})"
     r"|(?P<rub>r):(?P<rid>\d{1,12}):(?P<key>[a-z0-9_]{1,20})"
     r"|(?P<img>i):(?P<iid>\d{1,12}):(?P<on>[01])"
+    r"|(?P<src>s):(?P<sid>[a-z0-9_]{1,40}):(?P<want>[01])"
     r"|(?P<ok>ok):(?P<okday>\d{4}-\d\d-\d\d):(?P<n>\d)"
     r"|(?P<day_act>ps|go):(?P<day>\d{4}-\d\d-\d\d)"
 )
@@ -67,6 +69,7 @@ HELP = """Тут ви відбираєте новини для каналу «Т
 /pending — новини без рішення
 /queue — черга
 /filtered — що відсіяно й чому
+/sources — джерела: увімкнути чи вимкнути
 /status — стан"""
 
 
@@ -98,6 +101,7 @@ class Editor:
         channel_id: str | int,
         store: Store,
         cfg: Config,
+        sources: Sources,
         planner: DayPlanner,
         collector: Collector,
         clock: Callable[[], datetime],
@@ -109,6 +113,7 @@ class Editor:
         self._channel = channel_id
         self._store = store
         self._cfg = cfg
+        self._sources = sources
         self._planner = planner
         self._collector = collector
         self._clock = clock
@@ -127,6 +132,7 @@ class Editor:
             "queue": self._queue,
             "filtered": self._filtered,
             "status": self._status,
+            "sources": self._sources_command,
         }
 
     # --- вхідні події ---
@@ -180,6 +186,8 @@ class Editor:
                 answer = await self._confirm(m["okday"], int(m["n"]))
             elif m["day_act"]:
                 answer = await self._day_action(m["day_act"], m["day"])
+            elif m["src"]:
+                answer = await self._switch_source(m["sid"], m["want"] == "1", message_id)
             else:
                 news = self._store.get(int(m["id"] or m["rid"] or m["iid"]))
                 if news:
@@ -329,8 +337,15 @@ class Editor:
         # Картинки завантажуються довго: без блокування /collect показав би ті самі новини вдруге.
         async with self._cards:
             for news in self._collector.candidates():
+                # Редактор міг вимкнути джерело, поки надсилалися попередні картки чи завантажувалася картинка.
+                if self._sources.muted(news.source_id):
+                    continue
+                image_id = await self._show_image(news, CARD_IMAGE_TIMEOUT)
+                if self._sources.muted(news.source_id):
+                    await self._delete(image_id)
+                    continue
                 try:
-                    message = await self._send_card(news, quiet=self._is_night())
+                    message = await self._send_card(news, image_id, quiet=self._is_night())
                 except TelegramError as e:
                     log.warning("Картку не надіслано: %s", type(e).__name__)
                     break  # новина лишається pending до наступного збору
@@ -338,9 +353,8 @@ class Editor:
                 sent += 1
         return sent
 
-    async def _send_card(self, news: News, *, quiet: bool = False, timeout: float = CARD_IMAGE_TIMEOUT) -> Message:
-        image_id = await self._show_image(news, timeout)
-        news = self._store.get(news.id)
+    async def _send_card(self, news: News, image_id: int | None, *, quiet: bool = False) -> Message:
+        news = self._store.get(news.id)  # показ картинки міг змінити її стан
         return await self._say(self.card_text(news), self._card_keyboard(news), quiet=quiet, reply_to=image_id)
 
     async def _retry_image(self, news: News, message_id: int | None) -> str:
@@ -526,13 +540,16 @@ class Editor:
         await self._say(HELP.format(mode=HELP_TEST.format(delay) if self._planner.test_mode else HELP_SCHEDULE))
 
     async def _collect(self) -> None:
+        if not self._sources.active:
+            await self._say("Усі джерела вимкнено, збирати немає звідки. Увімкнути: /sources")
+            return
         await self._say("Збираю новини…")
         summary = await self._collector.collect()
         if summary is None:
             await self._say("Збір уже триває.")
             return
         sent = await self.send_cards()
-        text = f"Нових: {summary.new}. Відсіяно: {summary.filtered}. Показано: {sent}. Чекають показу: {self._store.count('pending')}."
+        text = f"Нових: {summary.new}. Відсіяно: {summary.filtered}. Показано: {sent}. Чекають показу: {len(self._collector.pending())}."
         if summary.failed:
             text += "\nНе відповіли: " + esc(", ".join(summary.failed))
         await self._say(text)
@@ -540,9 +557,9 @@ class Editor:
     async def _pending(self) -> None:
         waiting = self._store.with_status("sent", limit=10)
         for news in waiting:
-            message = await self._send_card(news, timeout=RETRY_TIMEOUT)
+            message = await self._send_card(news, await self._show_image(news, RETRY_TIMEOUT))
             self._store.set_message(news.id, message.message_id)
-        await self._say(f"Без рішення: {self._store.count('sent')}. Ще не показано: {self._store.count('pending')}.")
+        await self._say(f"Без рішення: {self._store.count('sent')}. Ще не показано: {len(self._collector.pending())}.")
 
     async def _queue(self) -> None:
         queue = self._store.queue()
@@ -567,7 +584,9 @@ class Editor:
     async def _status(self) -> None:
         last = self._collector.last_run
         lines = [f"Останній збір: {local(last, '%d.%m %H:%M')}" if last else "Збору після запуску ще не було"]
-        for source in self._cfg.active_sources:
+        active = self._sources.active
+        lines.append(f"Джерел увімкнено: {len(active)} із {len(self._sources.all)}")
+        for source in active:
             since = self._store.source(source.id).failing_since
             if since:
                 lines.append(f"⚠️ {esc(source.name)} не відповідає з {local(since, '%d.%m %H:%M')}")
@@ -587,6 +606,42 @@ class Editor:
             states = {None: "плану ще немає", "proposed": "план не підтверджено", "paused": "пауза"}
             lines.append("Сьогодні: " + states[plan.status if plan else None])
         await self._say("\n".join(lines))
+
+    # --- джерела ---
+
+    def _sources_view(self) -> tuple[str, InlineKeyboardMarkup]:
+        lines, buttons = [], []
+        active = self._sources.active
+        for source in self._sources.all:
+            name = esc(source.name, 40)
+            if source not in active:
+                lines.append(f"🚫 {name}: вимкнено")
+                buttons.append(button(f"Увімкнути {cut(source.name, 40)}", f"s:{source.id}:1"))
+                continue
+            since = self._store.source(source.id).failing_since
+            lines.append(f"⚠️ {name}: не відповідає з {local(since, '%d.%m %H:%M')}" if since else f"✅ {name}")
+            buttons.append(button(f"Вимкнути {cut(source.name, 40)}", f"s:{source.id}:0"))
+        text = f"Джерела каналу: увімкнено {len(active)} із {len(lines)}\n\n" + "\n".join(lines)
+        if not active:
+            text += "\n\n⚠️ Усі джерела вимкнено: нових новин не буде."
+        return text, InlineKeyboardMarkup([buttons[i : i + 2] for i in range(0, len(buttons), 2)])
+
+    async def _sources_command(self) -> None:
+        await self._say(*self._sources_view())
+
+    async def _switch_source(self, source_id: str, on: bool, message_id: int | None) -> str:
+        source = self._sources.find(source_id)
+        if source is None:
+            answer = "Такого джерела вже немає"
+        else:
+            name = cut(source.name, 40)
+            if not self._sources.switch(source, on):
+                answer = f"{name}: уже {'ввімкнено' if on else 'вимкнено'}"
+            else:
+                log.info("Джерело %s %s", source.id, "увімкнено" if on else "вимкнено")
+                answer = f"{name}: увімкнено, новини прийдуть з наступним збором" if on else f"{name}: вимкнено"
+        await self._edit(message_id, *self._sources_view())
+        return answer
 
     # --- сповіщення ---
 
@@ -639,6 +694,14 @@ class Editor:
             reply_parameters=ReplyParameters(reply_to, allow_sending_without_reply=True) if reply_to else None,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
+
+    async def _delete(self, message_id: int | None) -> None:
+        if message_id is None:
+            return
+        try:
+            await self._bot.delete_message(self._id, message_id)
+        except TelegramError as e:
+            log.info("Повідомлення не видалено: %s", type(e).__name__)
 
     async def _edit(self, message_id: int | None, text: str, keyboard: InlineKeyboardMarkup | None) -> None:
         if message_id is None:

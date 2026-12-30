@@ -10,6 +10,7 @@ from telegram.error import BadRequest
 
 from ogn.config import KYIV, parse_config
 from ogn.planner import DayPlanner
+from ogn.sources import Sources
 from ogn.store import NewItem, Store
 
 ROOT = Path(__file__).parent.parent
@@ -151,8 +152,9 @@ def add(store, clock):
 class FakeCollector:
     """Збір без мережі: показує все, що чекає."""
 
-    def __init__(self, store):
+    def __init__(self, store, sources):
         self._store = store
+        self._sources = sources
         self.last_run = None
         self.busy = False
 
@@ -161,16 +163,23 @@ class FakeCollector:
 
         return None if self.busy else Summary(new=3, filtered=2, passed=1, failed=["Куншт"])
 
-    def candidates(self):
-        return self._store.with_status("pending")
+    def pending(self):
+        return [n for n in self._store.with_status("pending") if not self._sources.muted(n.source_id)]
+
+    candidates = pending
 
     def broken_sources(self):
         return []
 
 
 @pytest.fixture
-def collector(store):
-    return FakeCollector(store)
+def sources(cfg, store):
+    return Sources(cfg, store)
+
+
+@pytest.fixture
+def collector(store, sources):
+    return FakeCollector(store, sources)
 
 
 @pytest.fixture
@@ -186,7 +195,7 @@ def pages():
 
 
 @pytest.fixture
-def editor(bot, store, cfg, planner, collector, clock, images, pages):
+def editor(bot, store, cfg, sources, planner, collector, clock, images, pages):
     from ogn.editor import Editor
 
     async def load(url):
@@ -195,7 +204,7 @@ def editor(bot, store, cfg, planner, collector, clock, images, pages):
     async def find(link):
         return pages[link]
 
-    return Editor(bot, EDITOR_ID, CHANNEL, store, cfg, planner, collector, clock, load, find)
+    return Editor(bot, EDITOR_ID, CHANNEL, store, cfg, sources, planner, collector, clock, load, find)
 
 
 @pytest.fixture

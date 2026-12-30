@@ -79,7 +79,7 @@ async def test_note_only_as_reply(chat, store, bot, add):
     assert store.get(n).editor_note == "Другий"
 
 
-@pytest.mark.parametrize("data", ["", "a:", "a:1:2", "a:999", "q:1", "ok:2027-01-11:0", "ok:2027-13-99:4", "ps:x", "go:2020-01-01"])
+@pytest.mark.parametrize("data", ["", "a:", "a:1:2", "a:999", "q:1", "ok:2027-01-11:0", "ok:2027-13-99:4", "ps:x", "go:2020-01-01", "s:", "s:shotam", "s:shotam:2", "s:ШоТам:0"])
 async def test_damaged_buttons(chat, store, add, data):
     n = add("sent")
     assert await chat.press(data)
@@ -95,7 +95,7 @@ async def test_stranger_gets_silence(chat, store, bot, add):
     assert store.get(n).status == "sent"
 
 
-@pytest.mark.parametrize("command", ["/start", "/plan", "/collect", "/pending", "/queue", "/filtered", "/status", "/help@x_bot"])
+@pytest.mark.parametrize("command", ["/start", "/plan", "/collect", "/pending", "/queue", "/filtered", "/status", "/sources", "/help@x_bot"])
 async def test_commands_answer(chat, bot, add, clock, command):
     add("sent"), add(), add("filtered", filter_reason="Війна: «зсу»", article_check=None)
     clock.at("2027-01-11 08:00")
@@ -358,3 +358,122 @@ async def test_slow_site_does_not_block_editor(editor, chat, store, add, monkeyp
     editor._load_image = hang
     n = add("sent", image_url=IMAGE)
     assert await chat.press(f"f:{n}") == "Картинки немає: не вдалося завантажити"
+
+
+async def test_sources_list(chat, bot, store, sources, clock):
+    store.source_failed("chytomo", clock())
+    store.source_failed("kunsht", clock())
+    sources.switch(sources.find("kunsht"), False)
+    await chat.write("/sources")
+    text = bot.chat[-1].text
+    assert text.startswith("Джерела каналу: увімкнено 9 із 10\n\n✅ ШоТам\n✅ Рубрика\n")
+    assert "⚠️ Читомо: не відповідає з 11.01 07:00" in text and "🚫 Куншт: вимкнено" in text
+    assert text.count("⚠️") == 1
+    keys = buttons(bot.chat[-1])
+    assert len(keys) == 10
+    assert keys["Вимкнути ШоТам"] == "s:shotam:0" and keys["Увімкнути Куншт"] == "s:kunsht:1"
+    await chat.write("/start")
+    assert "/sources" in bot.chat[-1].text
+
+
+async def test_source_buttons(chat, bot, sources):
+    shotam = sources.find("shotam")
+    assert await chat.press("s:shotam:0", message_id=7) == "ШоТам: вимкнено"
+    assert not sources.is_on(shotam)
+    assert bot.edits[-1].message_id == 7 and "🚫 ШоТам: вимкнено" in bot.edits[-1].text
+    assert buttons(bot.edits[-1])["Увімкнути ШоТам"] == "s:shotam:1"
+    assert await chat.press("s:shotam:0") == "ШоТам: уже вимкнено"
+    assert not sources.is_on(shotam) and len(bot.edits) == 2
+    assert await chat.press("s:shotam:1") == "ШоТам: увімкнено, новини прийдуть з наступним збором"
+    assert sources.is_on(shotam)
+    assert await chat.press("s:shotam:1") == "ШоТам: уже ввімкнено"
+    assert await chat.press("s:gone:0") == "Такого джерела вже немає" and len(bot.edits) == 5
+
+
+async def test_failure_mark_is_reset_by_return(chat, bot, store, clock):
+    store.source_failed("shotam", clock())
+    await chat.press("s:shotam:0")
+    assert "⚠️" not in bot.edits[-1].text
+    await chat.press("s:shotam:1")
+    assert "✅ ШоТам" in bot.edits[-1].text
+
+
+async def test_stranger_does_not_manage_sources(chat, bot, sources):
+    await chat.write("/sources", user=5)
+    await chat.press("s:shotam:0", user=5)
+    assert bot.sent == [] and bot.edits == [] and chat.answers == []
+    assert sources.is_on(sources.find("shotam"))
+
+
+async def test_all_sources_off(chat, bot, sources):
+    for s in sources.all:
+        await chat.press(f"s:{s.id}:0")
+    assert "увімкнено 0 із 10" in bot.edits[-1].text
+    assert "⚠️ Усі джерела вимкнено: нових новин не буде." in bot.edits[-1].text
+    await chat.write("/collect")
+    assert [m.text for m in bot.chat] == ["Усі джерела вимкнено, збирати немає звідки. Увімкнути: /sources"]
+
+
+async def test_counts_without_switched_off(chat, bot, store, add):
+    add("pending"), add("pending", source_id="kunsht")
+    await chat.press("s:kunsht:0")
+    await chat.write("/pending")
+    assert "Ще не показано: 1." in bot.chat[-1].text
+    await chat.write("/collect")
+    assert "Показано: 1. Чекають показу: 0." in bot.chat[-1].text and store.count("pending") == 1
+    await chat.write("/status")
+    assert "Джерел увімкнено: 9 із 10" in bot.chat[-1].text
+
+
+async def test_approved_news_stay(chat, editor, store, add):
+    n = add(image_url=IMAGE)
+    store.set_image(n, "file")
+    before, card = store.get(n), editor.card_text(store.get(n))
+    await chat.press("s:shotam:0")
+    assert store.get(n) == before and editor.card_text(before) == card
+
+
+async def test_thirty_sources_fit(bot, store, cfg, planner, collector, clock):
+    from dataclasses import replace
+
+    from ogn.editor import Editor
+    from ogn.sources import Sources
+
+    many = tuple(replace(cfg.sources[0], id=f"{i:040}", name="Довга <назва> " * 20) for i in range(30))
+    big = replace(cfg, sources=many)
+    for s in many:
+        store.source_failed(s.id, clock())
+    await Editor(bot, 111, "@c", store, big, Sources(big, store), planner, collector, clock, None, None)._sources_command()
+    message = bot.chat[-1]
+    rows = message.reply_markup.inline_keyboard
+    assert len(message.text) <= 4096 and sum(map(len, rows)) == 30
+    assert all(len(b.callback_data.encode()) <= 64 for row in rows for b in row)
+
+
+async def test_source_switched_off_between_cards(editor, bot, store, sources, add):
+    first, second = add("pending"), add("pending")
+    say = editor._say
+
+    async def say_and_switch(*args, **kwargs):
+        sources.switch(sources.find("shotam"), False)
+        return await say(*args, **kwargs)
+
+    editor._say = say_and_switch
+    assert await editor.send_cards() == 1
+    assert (store.get(first).status, store.get(second).status) == ("sent", "pending")
+    assert len(bot.chat) == 1
+
+
+async def test_source_switched_off_while_image_loads(editor, bot, store, sources, add):
+    n = add("pending", image_url=IMAGE)
+    other = add("pending", source_id="kunsht")
+
+    async def load(_):
+        sources.switch(sources.find("shotam"), False)
+        return b"jpeg"
+
+    editor._load_image = load
+    assert await editor.send_cards() == 1
+    picture, card = bot.chat
+    assert bot.deleted == [picture.message_id]
+    assert store.get(n).status == "pending" and store.get(other).editor_message_id == card.message_id
